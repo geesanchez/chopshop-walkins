@@ -2,13 +2,15 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import twilio from "twilio";
 import { createServiceClient } from "@/lib/supabase/server";
+import { createPhoneVerifiedToken, isDemoMode } from "@/lib/pin-hash";
+import { DEMO_OTP_CODE } from "@/lib/demo-store";
 
 const VERIFY_LIMIT = 5;
 const VERIFY_WINDOW_MINUTES = 15;
 
 const VerifyCodeSchema = z.object({
   phone: z.string().min(1).max(20),
-  code: z.string().min(4).max(10),
+  code: z.string().regex(/^\d{4,10}$/, "Enter a valid numeric code"),
 });
 
 async function isRateLimited(
@@ -56,8 +58,21 @@ async function recordAttempt(
   }
 }
 
+function buildVerifiedResponse(e164: string) {
+  const token = createPhoneVerifiedToken(e164);
+  const response = NextResponse.json({ verified: true, phone: e164 });
+  response.cookies.set("phone_verified", token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict",
+    path: "/",
+    maxAge: 10 * 60, // 10 minutes
+  });
+  return response;
+}
+
 export async function POST(request: NextRequest) {
-  let body;
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
@@ -67,14 +82,30 @@ export async function POST(request: NextRequest) {
 
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Phone and code required" },
+      { error: "Phone and numeric code required" },
       { status: 400 }
     );
   }
 
-  // Normalize phone for rate limit lookup (same logic as send-code)
   const digits = parsed.data.phone.replace(/\D/g, "");
   const e164 = digits.startsWith("1") ? `+${digits}` : `+1${digits}`;
+
+  if (e164.length !== 12) {
+    return NextResponse.json(
+      { error: "Invalid phone number" },
+      { status: 400 }
+    );
+  }
+
+  if (isDemoMode()) {
+    if (parsed.data.code === DEMO_OTP_CODE) {
+      return buildVerifiedResponse(e164);
+    }
+    return NextResponse.json(
+      { error: `Invalid code. In demo mode, enter ${DEMO_OTP_CODE}.` },
+      { status: 401 }
+    );
+  }
 
   const supabase = createServiceClient();
 
@@ -97,7 +128,7 @@ export async function POST(request: NextRequest) {
       });
 
     if (check.status === "approved") {
-      return NextResponse.json({ verified: true });
+      return buildVerifiedResponse(e164);
     }
 
     return NextResponse.json(

@@ -13,11 +13,21 @@ function safeCompare(a: string, b: string): boolean {
 }
 
 export async function GET(request: NextRequest) {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) {
+    console.error("[cleanup] CRON_SECRET environment variable is not configured");
+    return NextResponse.json(
+      { error: "Server misconfiguration" },
+      { status: 500 }
+    );
+  }
+
   const authHeader = request.headers.get("authorization") ?? "";
-  const expected = `Bearer ${process.env.CRON_SECRET}`;
+  const expected = `Bearer ${cronSecret}`;
   if (!safeCompare(authHeader, expected)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
   const supabase = createServiceClient();
   const now = new Date().toISOString();
   const remoteCutoff = new Date(Date.now() - REMOTE_EXPIRE_MINUTES * 60 * 1000).toISOString();
@@ -26,17 +36,17 @@ export async function GET(request: NextRequest) {
   // 1. Remove remote "on_my_way" entries that have been waiting over 30 min
   const { data: remoteExpired } = await supabase
     .from("queue_entries")
-    .update({ status: "removed", completed_at: now })
+    .update({ status: "removed", completed_at: now, phone: null })
     .eq("status", "waiting")
     .eq("source", "remote")
     .eq("arrival_status", "on_my_way")
     .lt("created_at", remoteCutoff)
     .select("id");
 
-  // 2. Remove any waiting entries older than 2 hours (they probably left)
+  // 2. Remove any waiting entries older than 2 hours
   const { data: waitingExpired } = await supabase
     .from("queue_entries")
-    .update({ status: "removed", completed_at: now })
+    .update({ status: "removed", completed_at: now, phone: null })
     .eq("status", "waiting")
     .lt("created_at", waitingCutoff)
     .select("id");
@@ -59,7 +69,7 @@ export async function GET(request: NextRequest) {
       if (elapsed > maxMinutes) {
         const { error: updateErr } = await supabase
           .from("queue_entries")
-          .update({ status: "completed", completed_at: now })
+          .update({ status: "completed", completed_at: now, phone: null })
           .eq("id", entry.id);
         if (updateErr) {
           console.error(`[cleanup] Failed to auto-complete entry ${entry.id}: ${updateErr.message}`);

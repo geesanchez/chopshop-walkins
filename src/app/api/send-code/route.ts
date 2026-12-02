@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import twilio from "twilio";
 import { createServiceClient } from "@/lib/supabase/server";
+import { isDemoMode } from "@/lib/pin-hash";
+import { DEMO_OTP_CODE, getDemoState } from "@/lib/demo-store";
 
 const SMS_LIMIT = 3;
 const SMS_WINDOW_MINUTES = 15;
@@ -57,7 +59,7 @@ async function recordAttempt(
 }
 
 export async function POST(request: NextRequest) {
-  let body;
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
@@ -67,12 +69,47 @@ export async function POST(request: NextRequest) {
 
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Phone number required" },
+      { error: "Phone number and verification required" },
       { status: 400 }
     );
   }
 
-  // Verify Turnstile token with Cloudflare before doing anything else
+  // Normalize: strip non-digits, ensure +1 prefix for US numbers
+  const digits = parsed.data.phone.replace(/\D/g, "");
+  const e164 = digits.startsWith("1") ? `+${digits}` : `+1${digits}`;
+
+  if (e164.length !== 12) {
+    return NextResponse.json(
+      { error: "Enter a valid 10-digit US phone number" },
+      { status: 400 }
+    );
+  }
+
+  if (isDemoMode()) {
+    const state = getDemoState();
+    if (!state.settings.is_open) {
+      return NextResponse.json(
+        { error: "The shop is currently closed." },
+        { status: 409 }
+      );
+    }
+    const activeCount = state.entries.filter(
+      (e) => e.status === "waiting" || e.status === "in_progress"
+    ).length;
+    if (activeCount >= state.settings.queue_cap) {
+      return NextResponse.json(
+        { error: "Queue is full right now. Check back shortly!" },
+        { status: 409 }
+      );
+    }
+    return NextResponse.json({
+      success: true,
+      phone: e164,
+      demoCode: DEMO_OTP_CODE,
+    });
+  }
+
+  // Verify Turnstile token with Cloudflare before spending Twilio SMS
   const turnstileSecret = process.env.TURNSTILE_SECRET_KEY;
   if (!turnstileSecret) {
     if (process.env.NODE_ENV === "production") {
@@ -106,18 +143,35 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // Normalize: strip non-digits, ensure +1 prefix for US numbers
-  const digits = parsed.data.phone.replace(/\D/g, "");
-  const e164 = digits.startsWith("1") ? `+${digits}` : `+1${digits}`;
+  const supabase = createServiceClient();
 
-  if (e164.length !== 12) {
+  // Avoid sending paid SMS if shop is closed or queue is already full
+  const { data: settings } = await supabase
+    .from("shop_settings")
+    .select("is_open, queue_cap")
+    .limit(1)
+    .single();
+
+  if (settings && !settings.is_open) {
     return NextResponse.json(
-      { error: "Enter a valid 10-digit US phone number" },
-      { status: 400 }
+      { error: "The shop is currently closed." },
+      { status: 409 }
     );
   }
 
-  const supabase = createServiceClient();
+  if (settings) {
+    const { count: activeCount } = await supabase
+      .from("queue_entries")
+      .select("id", { count: "exact", head: true })
+      .in("status", ["waiting", "in_progress"]);
+
+    if (activeCount !== null && activeCount >= settings.queue_cap) {
+      return NextResponse.json(
+        { error: "Queue is full right now. Check back shortly!" },
+        { status: 409 }
+      );
+    }
+  }
 
   if (await isRateLimited(supabase, e164)) {
     return NextResponse.json(

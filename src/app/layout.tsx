@@ -23,7 +23,6 @@ export const viewport: Viewport = {
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://queue.thechopshopwatsonville.com"),
-  alternates: { canonical: "/" },
   title: {
     default: "The Chop Shop — Walk-in Queue",
     template: "%s | The Chop Shop",
@@ -47,6 +46,10 @@ export const metadata: Metadata = {
     title: "The Chop Shop",
   },
 };
+
+const IS_DEMO_MODE =
+  process.env.NEXT_PUBLIC_DEMO_MODE === "true" &&
+  process.env.NODE_ENV !== "production";
 
 export default function RootLayout({
   children,
@@ -111,15 +114,23 @@ export default function RootLayout({
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-gold focus:px-4 focus:py-2 focus:text-black focus:font-bold"
+        >
+          Skip to content
+        </a>
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
-        <script
-          src="https://challenges.cloudflare.com/turnstile/v0/api.js"
-          async
-          defer
-        />
+        {!IS_DEMO_MODE && (
+          <script
+            src="https://challenges.cloudflare.com/turnstile/v0/api.js"
+            async
+            defer
+          />
+        )}
         {children}
         <Analytics />
       </body>

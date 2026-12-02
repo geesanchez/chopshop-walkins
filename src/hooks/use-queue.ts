@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase/client";
 import type {
   QueueEntryWithService,
@@ -9,75 +9,191 @@ import type {
   ShopSettings,
 } from "@/lib/supabase/types";
 
-export function useQueue() {
+export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "offline";
+
+export interface UseQueueOptions {
+  includeBarbers?: boolean;
+  simulateOffline?: boolean;
+}
+
+const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
+const STALE_THRESHOLD_MS = 25_000;
+
+export function useQueue(options: UseQueueOptions = {}) {
+  const { includeBarbers = false, simulateOffline = false } = options;
+
   const [queue, setQueue] = useState<QueueEntryWithService[]>([]);
   const [services, setServices] = useState<Service[]>([]);
   const [barbers, setBarbers] = useState<Barber[]>([]);
   const [shopSettings, setShopSettings] = useState<ShopSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("connecting");
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const simulateOfflineRef = useRef(simulateOffline);
+
+  useEffect(() => {
+    simulateOfflineRef.current = simulateOffline;
+    if (simulateOffline) {
+      setConnectionStatus("offline");
+    }
+  }, [simulateOffline]);
+
+  const fetchDemoSnapshot = useCallback(async () => {
+    if (simulateOfflineRef.current) {
+      setConnectionStatus("offline");
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/demo/state?includeBarbers=${includeBarbers ? "true" : "false"}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setQueue(data.queue ?? []);
+      setServices(data.services ?? []);
+      if (includeBarbers) setBarbers(data.barbers ?? []);
+      setShopSettings(data.shopSettings ?? null);
+      setError(null);
+      setConnectionStatus("live");
+      setLastUpdatedAt(Date.now());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Connection failed";
+      setError(msg);
+      setConnectionStatus("offline");
+    }
+  }, [includeBarbers]);
 
   const fetchQueue = useCallback(async () => {
-    const { data, error } = await supabase
+    if (IS_DEMO_CLIENT) {
+      await fetchDemoSnapshot();
+      return;
+    }
+    if (simulateOfflineRef.current) {
+      setConnectionStatus("offline");
+      return;
+    }
+    const { data, error: qErr } = await supabase
       .from("queue_entries")
-      .select("id, customer_name, service_id, status, arrival_status, position, source, assigned_barber_id, created_at, called_at, completed_at, services(*)")
+      .select(
+        "id, customer_name, service_id, status, arrival_status, position, source, assigned_barber_id, created_at, called_at, completed_at, services(*)"
+      )
       .in("status", ["waiting", "in_progress"])
       .order("position", { ascending: true });
 
-    if (error) console.error("fetchQueue error:", error);
-    if (data) setQueue(data as unknown as QueueEntryWithService[]);
-  }, []);
+    if (qErr) {
+      console.error("fetchQueue error:", qErr);
+      setConnectionStatus("reconnecting");
+      return;
+    }
+    if (data) {
+      setQueue(data as unknown as QueueEntryWithService[]);
+      setLastUpdatedAt(Date.now());
+      setConnectionStatus("live");
+    }
+  }, [fetchDemoSnapshot]);
 
   const fetchServices = useCallback(async () => {
-    const { data, error } = await supabase
+    if (IS_DEMO_CLIENT) return;
+    const { data, error: sErr } = await supabase
       .from("services")
       .select("id, name, duration_minutes, price")
       .eq("is_active", true)
       .order("name");
 
-    if (error) console.error("fetchServices error:", error);
+    if (sErr) console.error("fetchServices error:", sErr);
     if (data) setServices(data as Service[]);
   }, []);
 
   const fetchBarbers = useCallback(async () => {
-    const { data, error } = await supabase
+    if (IS_DEMO_CLIENT || !includeBarbers) return;
+    const { data, error: bErr } = await supabase
       .from("barbers")
       .select("id, name")
       .eq("is_active", true)
       .order("name");
 
-    if (error) console.error("fetchBarbers error:", error);
+    if (bErr) console.error("fetchBarbers error:", bErr);
     if (data) setBarbers(data as Barber[]);
-  }, []);
+  }, [includeBarbers]);
 
   const fetchShopSettings = useCallback(async () => {
-    const { data, error } = await supabase
+    if (IS_DEMO_CLIENT) return;
+    if (simulateOfflineRef.current) {
+      setConnectionStatus("offline");
+      return;
+    }
+    const { data, error: setErr } = await supabase
       .from("shop_settings")
       .select("id, is_open, queue_cap, active_barbers, updated_at")
       .limit(1)
       .single();
 
-    if (error) {
-      console.error("fetchShopSettings error:", error);
-      setError(`Shop settings: ${error.message}`);
+    if (setErr) {
+      console.error("fetchShopSettings error:", setErr);
+      setError(`Could not load shop status (${setErr.message})`);
+      setConnectionStatus("offline");
+      return;
     }
-    if (data) setShopSettings(data);
+    if (data) {
+      setShopSettings(data);
+      setError(null);
+      setLastUpdatedAt(Date.now());
+      setConnectionStatus("live");
+    }
   }, []);
 
-  useEffect(() => {
-    async function init() {
-      setLoading(true);
+  const retry = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    setConnectionStatus("connecting");
+    if (IS_DEMO_CLIENT) {
+      await fetchDemoSnapshot();
+    } else {
       await Promise.all([
         fetchQueue(),
         fetchServices(),
         fetchBarbers(),
         fetchShopSettings(),
       ]);
-      setLoading(false);
     }
-    init().catch(() => {});
+    setLoading(false);
+  }, [fetchDemoSnapshot, fetchQueue, fetchServices, fetchBarbers, fetchShopSettings]);
 
-    // Subscribe to queue changes
+  useEffect(() => {
+    let active = true;
+
+    async function init() {
+      setLoading(true);
+      if (IS_DEMO_CLIENT) {
+        await fetchDemoSnapshot();
+      } else {
+        await Promise.all([
+          fetchQueue(),
+          fetchServices(),
+          fetchBarbers(),
+          fetchShopSettings(),
+        ]);
+      }
+      if (active) setLoading(false);
+    }
+    init().catch(() => {
+      if (active) setLoading(false);
+    });
+
+    if (IS_DEMO_CLIENT) {
+      const demoPoll = setInterval(() => {
+        fetchDemoSnapshot().catch(() => {});
+      }, 2_000);
+      return () => {
+        active = false;
+        clearInterval(demoPoll);
+      };
+    }
+
     const queueChannel = supabase
       .channel("queue-realtime")
       .on(
@@ -94,7 +210,14 @@ export function useQueue() {
           fetchShopSettings().catch(() => {});
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (!active || simulateOfflineRef.current) return;
+        if (status === "SUBSCRIBED") {
+          setConnectionStatus("live");
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          setConnectionStatus("reconnecting");
+        }
+      });
 
     // Polling fallback — keeps data fresh if Realtime disconnects
     const pollInterval = setInterval(() => {
@@ -103,24 +226,32 @@ export function useQueue() {
     }, 10_000);
 
     return () => {
+      active = false;
       supabase.removeChannel(queueChannel);
       clearInterval(pollInterval);
     };
-  }, [fetchQueue, fetchServices, fetchBarbers, fetchShopSettings]);
+  }, [fetchDemoSnapshot, fetchQueue, fetchServices, fetchBarbers, fetchShopSettings]);
 
-  // Queue is already filtered to waiting + in_progress by the query
+  // Periodically evaluate staleness even if no events arrive
+  useEffect(() => {
+    const staleTimer = setInterval(() => setNowTick(Date.now()), 5_000);
+    return () => clearInterval(staleTimer);
+  }, []);
+
+  const isStale =
+    simulateOffline ||
+    connectionStatus === "offline" ||
+    (lastUpdatedAt !== null && nowTick - lastUpdatedAt > STALE_THRESHOLD_MS);
+
   const activeCount = queue.length;
-
   const isFull = shopSettings ? activeCount >= shopSettings.queue_cap : false;
 
-  // Compute live place in line (1-based). Returns 0 if not found in waiting list.
   const placeInLine = (entryId: string): number => {
     const waitingEntries = queue.filter((e) => e.status === "waiting");
     const index = waitingEntries.findIndex((e) => e.id === entryId);
     return index === -1 ? 0 : index + 1;
   };
 
-  // Check if an entry is currently being served (in_progress)
   const isBeingServed = (entryId: string): boolean => {
     return queue.some((e) => e.id === entryId && e.status === "in_progress");
   };
@@ -132,13 +263,17 @@ export function useQueue() {
     const index = waitingEntries.findIndex((e) => e.id === entryId);
     if (index === -1) return 0;
 
-    // Sum durations of people AHEAD only (not including self)
+    // If an active barber chair is currently open for this customer, wait is 0 min
+    const freeBarbers = Math.max(0, activeBarbers - inProgressEntries.length);
+    if (index < freeBarbers) return 0;
+
+    // Sum durations of people ahead who still need chairs after free barbers are filled
     let totalMinutes = 0;
-    for (let i = 0; i < index; i++) {
+    for (let i = freeBarbers; i < index; i++) {
       totalMinutes += waitingEntries[i].services?.duration_minutes ?? 45;
     }
 
-    // Add actual remaining time for people currently in the chair
+    // Add remaining time for customers currently in the chair
     for (const entry of inProgressEntries) {
       const duration = entry.services?.duration_minutes ?? 45;
       if (entry.called_at) {
@@ -159,11 +294,15 @@ export function useQueue() {
     shopSettings,
     loading,
     error,
+    connectionStatus,
+    lastUpdatedAt,
+    isStale,
     activeCount,
     isFull,
     placeInLine,
     isBeingServed,
     estimateWait,
     refetch: fetchQueue,
+    retry,
   };
 }

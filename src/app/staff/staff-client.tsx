@@ -9,34 +9,25 @@ export function StaffClient() {
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
-    // Verify the HTTP-only cookie is valid on the server
-    fetch("/api/verify-pin")
-      .then((res) => {
-        if (res.ok) {
-          setAuthenticated(true);
-        } else {
-          setAuthenticated(false);
-        }
-      })
-      .catch(() => {
-        setAuthenticated(false);
-      })
-      .finally(() => {
-        setChecking(false);
-      });
+    fetch("/api/verify-pin?scope=staff", { cache: "no-store" })
+      .then((res) => setAuthenticated(res.ok))
+      .catch(() => setAuthenticated(false))
+      .finally(() => setChecking(false));
   }, []);
 
   if (checking) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
+      <main id="main-content" className="min-h-screen flex items-center justify-center">
         <p className="text-muted-foreground">Loading...</p>
-      </div>
+      </main>
     );
   }
 
   if (!authenticated) {
-    return <PinGate onAuthenticated={() => setAuthenticated(true)} />;
+    return (
+      <PinGate scope="staff" onAuthenticated={() => setAuthenticated(true)} />
+    );
   }
 
-  return <StaffDashboard />;
+  return <StaffDashboard onSignedOut={() => setAuthenticated(false)} />;
 }

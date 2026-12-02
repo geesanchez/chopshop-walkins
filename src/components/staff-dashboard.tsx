@@ -19,6 +19,8 @@ import {
 import {
   callNext,
   completeCut,
+  returnToQueue,
+  markNoShow,
   skipEntry,
   removeEntry,
   markArrived,
@@ -26,15 +28,35 @@ import {
   setActiveBarbers,
   setQueueCap,
   autoCleanup,
+  logoutSession,
 } from "@/lib/queue-actions";
 import { ChangePinDialog } from "@/components/change-pin-dialog";
 import type { QueueEntryWithService } from "@/lib/supabase/types";
 import Image from "next/image";
 import Link from "next/link";
 
-export function StaffDashboard() {
-  const { queue, barbers, shopSettings, loading, activeCount, error } = useQueue();
+interface StaffDashboardProps {
+  onSignedOut?: () => void;
+}
+
+const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
+
+export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
+  const {
+    queue,
+    barbers,
+    shopSettings,
+    loading,
+    activeCount,
+    error,
+    isStale,
+    refetch,
+    retry,
+  } = useQueue({ includeBarbers: true });
+
   const [completingEntry, setCompletingEntry] =
+    useState<QueueEntryWithService | null>(null);
+  const [noShowEntry, setNoShowEntry] =
     useState<QueueEntryWithService | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -44,8 +66,15 @@ export function StaffDashboard() {
   const [skippingEntry, setSkippingEntry] =
     useState<QueueEntryWithService | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Run auto-cleanup every 60 seconds to expire stale entries
+  // Live 30s ticker for "In Chair" elapsed duration
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Run auto-cleanup every 60 seconds to expire stale entries (incl. 30-min On My Way)
   useEffect(() => {
     const interval = setInterval(() => {
       autoCleanup().catch(() => {});
@@ -53,40 +82,51 @@ export function StaffDashboard() {
     return () => clearInterval(interval);
   }, []);
 
-  if (loading && !error) {
+  if (loading && !error && !shopSettings) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
-        <p className="text-muted-foreground">Loading...</p>
-      </div>
+      <main id="main-content" className="min-h-screen flex items-center justify-center">
+        <p className="text-muted-foreground">Loading dashboard...</p>
+      </main>
     );
   }
 
-  if (error || !shopSettings) {
+  if ((error || !shopSettings) && !shopSettings) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
-        <div className="text-center">
-          <p className="text-destructive font-medium">Failed to load dashboard</p>
-          <p className="text-muted-foreground text-sm mt-2">{error || "Could not fetch shop settings"}</p>
+      <main id="main-content" className="min-h-screen flex items-center justify-center p-6">
+        <div className="text-center space-y-4">
+          <p role="alert" className="text-destructive font-medium">
+            Failed to load dashboard
+          </p>
+          <p className="text-muted-foreground text-sm">
+            {error || "Could not fetch shop settings"}
+          </p>
+          <Button className="btn-gold h-11 px-6" onClick={() => retry()}>
+            Retry
+          </Button>
         </div>
-      </div>
+      </main>
     );
   }
 
   const waitingEntries = queue.filter((e) => e.status === "waiting");
   const inProgressEntries = queue.filter((e) => e.status === "in_progress");
+  const maxBarbers = Math.min(Math.max(barbers.length, 14), 20);
 
   async function handleAction(
     action: () => Promise<void>,
     actionId: string
-  ) {
+  ): Promise<boolean> {
     setActionLoading(actionId);
     setActionError(null);
     try {
       await action();
+      await refetch();
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : "Something went wrong";
       setActionError(message);
-      setTimeout(() => setActionError(null), 5000);
+      setTimeout(() => setActionError(null), 6000);
+      return false;
     } finally {
       setActionLoading(null);
     }
@@ -94,35 +134,43 @@ export function StaffDashboard() {
 
   async function handleCompleteCut() {
     if (!completingEntry) return;
-    setActionLoading("complete");
-    setActionError(null);
-    try {
-      await completeCut(
-        completingEntry.id,
-        completingEntry.customer_name,
-        completingEntry.service_id,
-        completingEntry.source,
-        completingEntry.called_at
-      );
-      setCompletingEntry(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Something went wrong";
-      setActionError(message);
-      setTimeout(() => setActionError(null), 5000);
-    } finally {
-      setActionLoading(null);
-    }
+    const ok = await handleAction(
+      () =>
+        completeCut(
+          completingEntry.id,
+          completingEntry.customer_name,
+          completingEntry.service_id,
+          completingEntry.source,
+          completingEntry.called_at
+        ),
+      "complete"
+    );
+    if (ok) setCompletingEntry(null);
+  }
+
+  async function handleSignOut() {
+    await logoutSession("staff");
+    onSignedOut?.();
+  }
+
+  async function handleResetDemo() {
+    await fetch("/api/demo/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "reset" }),
+    });
+    await refetch();
   }
 
   return (
-    <div className="min-h-screen p-4 max-w-4xl mx-auto">
+    <main id="main-content" className="min-h-screen p-4 max-w-4xl mx-auto">
       {/* Header */}
-      <div className="flex items-center justify-between mb-6">
+      <header className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <div className="flex items-center gap-3">
           <Link href="/">
             <Image
               src="/logo.jpeg"
-              alt="The Chop Shop"
+              alt="The Chop Shop home"
               width={48}
               height={48}
               className="rounded-full"
@@ -132,23 +180,44 @@ export function StaffDashboard() {
           <div>
             <h1 className="text-xl font-bold text-gold">Staff Dashboard</h1>
             <p className="text-sm text-muted-foreground">
-              {activeCount} / {shopSettings.queue_cap} in queue
+              {activeCount} / {shopSettings.queue_cap} in queue ·{" "}
+              <span className={isStale ? "text-yellow-400" : "text-emerald-400"}>
+                {isStale ? "Reconnecting..." : "Live"}
+              </span>
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {IS_DEMO_CLIENT && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-10 border-border text-foreground"
+              onClick={handleResetDemo}
+            >
+              Reset Demo
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
-            className="border-border text-muted-foreground"
+            className="h-10 border-border text-foreground"
             onClick={() => setShowChangePin(true)}
           >
             Change PIN
           </Button>
           <Button
+            size="sm"
+            variant="outline"
+            className="h-10 border-border text-foreground"
+            onClick={handleSignOut}
+          >
+            Sign Out
+          </Button>
+          <Button
             onClick={() => {
-              if (shopSettings.is_open && activeCount > 0) {
+              if (shopSettings.is_open && waitingEntries.length > 0) {
                 setShowCloseConfirm(true);
               } else {
                 handleAction(
@@ -160,23 +229,27 @@ export function StaffDashboard() {
             disabled={actionLoading === "toggle"}
             className={
               shopSettings.is_open
-                ? "bg-green-600 hover:bg-green-700 text-white"
-                : "bg-red-600 hover:bg-red-700 text-white"
+                ? "h-10 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold"
+                : "h-10 bg-red-700 hover:bg-red-800 text-white font-semibold"
             }
           >
             {shopSettings.is_open ? "Open — Close Shop" : "Closed — Open Shop"}
           </Button>
         </div>
-      </div>
+      </header>
 
       {/* Error Banner */}
       {actionError && (
-        <div role="alert" aria-live="polite" className="mb-4 p-3 rounded-lg bg-destructive/10 border border-destructive/30 flex items-center justify-between">
+        <div
+          role="alert"
+          aria-live="polite"
+          className="mb-4 p-3 rounded-lg bg-destructive/15 border border-destructive/40 flex items-center justify-between gap-2"
+        >
           <p className="text-destructive text-sm font-medium">{actionError}</p>
           <Button
             size="sm"
             variant="ghost"
-            className="text-destructive h-6 px-2"
+            className="text-destructive h-8 px-2"
             onClick={() => setActionError(null)}
           >
             Dismiss
@@ -185,18 +258,19 @@ export function StaffDashboard() {
       )}
 
       {/* Active Barbers Control */}
-      <Card className="mb-6 bg-card border-border">
-        <CardContent className="flex items-center justify-between p-4">
+      <Card className="mb-4 bg-card border-border">
+        <CardContent className="flex items-center justify-between p-4 gap-3">
           <div>
             <p className="font-medium">Barbers on walk-ins</p>
             <p className="text-sm text-muted-foreground">
-              Affects wait time estimates
+              Affects wait time estimates &amp; chair capacity
             </p>
           </div>
           <div className="flex items-center gap-3">
             <Button
               size="sm"
               variant="outline"
+              aria-label="Decrease active barbers"
               className="h-11 w-11 text-lg border-border"
               disabled={
                 shopSettings.active_barbers <= 1 ||
@@ -221,9 +295,10 @@ export function StaffDashboard() {
             <Button
               size="sm"
               variant="outline"
+              aria-label="Increase active barbers"
               className="h-11 w-11 text-lg border-border"
               disabled={
-                shopSettings.active_barbers >= barbers.length ||
+                shopSettings.active_barbers >= maxBarbers ||
                 actionLoading === "barbers"
               }
               onClick={() =>
@@ -244,7 +319,7 @@ export function StaffDashboard() {
       </Card>
 
       <Card className="mb-6 bg-card border-border">
-        <CardContent className="flex items-center justify-between p-4">
+        <CardContent className="flex items-center justify-between p-4 gap-3">
           <div>
             <p className="font-medium">Queue capacity</p>
             <p className="text-sm text-muted-foreground">
@@ -255,6 +330,7 @@ export function StaffDashboard() {
             <Button
               size="sm"
               variant="outline"
+              aria-label="Decrease queue capacity"
               className="h-11 w-11 text-lg border-border"
               disabled={
                 shopSettings.queue_cap <= 1 ||
@@ -279,6 +355,7 @@ export function StaffDashboard() {
             <Button
               size="sm"
               variant="outline"
+              aria-label="Increase queue capacity"
               className="h-11 w-11 text-lg border-border"
               disabled={
                 shopSettings.queue_cap >= 30 ||
@@ -305,27 +382,32 @@ export function StaffDashboard() {
 
       {/* In Progress */}
       {inProgressEntries.length > 0 && (
-        <div className="mb-6">
+        <section aria-label="In Chair" className="mb-6">
           <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3">
-            In Chair
+            In Chair ({inProgressEntries.length})
           </h2>
           <div className="grid gap-3">
             {inProgressEntries.map((entry) => {
               const duration = entry.services?.duration_minutes ?? 45;
               const elapsedMin = entry.called_at
-                ? (Date.now() - new Date(entry.called_at).getTime()) / 60000
+                ? Math.max(0, (nowMs - new Date(entry.called_at).getTime()) / 60000)
                 : 0;
               const isOverdue = elapsedMin > duration;
 
               return (
-                <Card key={entry.id} className={`bg-card ${isOverdue ? "border-yellow-500/60" : "border-gold/30"}`}>
+                <Card
+                  key={entry.id}
+                  className={`bg-card ${
+                    isOverdue ? "border-yellow-500/60" : "border-gold/40"
+                  }`}
+                >
                   <CardContent className="p-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
-                        <p className="font-semibold text-lg truncate max-w-[180px] sm:max-w-[250px]">
+                        <p className="font-semibold text-lg truncate max-w-[200px] sm:max-w-[280px]">
                           {entry.customer_name}
                         </p>
-                        <div className="flex items-center gap-2 mt-1">
+                        <div className="flex flex-wrap items-center gap-2 mt-1">
                           <Badge variant="secondary" className="text-xs">
                             {entry.services?.name}
                           </Badge>
@@ -337,16 +419,40 @@ export function StaffDashboard() {
                           </span>
                         </div>
                       </div>
-                      <Button
-                        onClick={() => setCompletingEntry(entry)}
-                        className="bg-green-600 hover:bg-green-700 text-white"
-                      >
-                        Done
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-10 border-border text-foreground"
+                          disabled={actionLoading === `return-${entry.id}`}
+                          onClick={() =>
+                            handleAction(
+                              () => returnToQueue(entry.id),
+                              `return-${entry.id}`
+                            )
+                          }
+                        >
+                          Return
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-10 border-destructive text-destructive hover:bg-destructive/10"
+                          onClick={() => setNoShowEntry(entry)}
+                        >
+                          No-Show
+                        </Button>
+                        <Button
+                          onClick={() => setCompletingEntry(entry)}
+                          className="h-10 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold"
+                        >
+                          Done
+                        </Button>
+                      </div>
                     </div>
                     {isOverdue && (
                       <div className="mt-3 p-2 rounded-md bg-yellow-500/10 border border-yellow-500/30">
-                        <p className="text-yellow-500 text-xs font-medium">
+                        <p className="text-yellow-400 text-xs font-medium">
                           Over expected time ({duration} min) — mark as done?
                         </p>
                       </div>
@@ -356,11 +462,11 @@ export function StaffDashboard() {
               );
             })}
           </div>
-        </div>
+        </section>
       )}
 
       {/* Waiting Queue */}
-      <div>
+      <section aria-label="Waiting Queue">
         <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3">
           Waiting ({waitingEntries.length})
         </h2>
@@ -375,14 +481,16 @@ export function StaffDashboard() {
           <div className="grid gap-3">
             {waitingEntries.map((entry, index) => (
               <Card key={entry.id} className="bg-card border-border">
-                <CardContent className="flex items-center justify-between p-4">
-                  <div className="flex items-center gap-4">
-                    <span className="text-2xl font-bold text-gold w-8 text-center">
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+                  <div className="flex items-center gap-4 min-w-0">
+                    <span className="text-2xl font-bold text-gold w-8 text-center shrink-0">
                       {index + 1}
                     </span>
-                    <div>
-                      <p className="font-semibold truncate max-w-[150px] sm:max-w-[200px]">{entry.customer_name}</p>
-                      <div className="flex items-center gap-2 mt-1">
+                    <div className="min-w-0">
+                      <p className="font-semibold truncate max-w-[160px] sm:max-w-[240px]">
+                        {entry.customer_name}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 mt-1">
                         <Badge variant="secondary" className="text-xs">
                           {entry.services?.name}
                         </Badge>
@@ -391,8 +499,8 @@ export function StaffDashboard() {
                             variant="outline"
                             className={
                               entry.arrival_status === "on_my_way"
-                                ? "border-yellow-500 text-yellow-500 text-xs"
-                                : "border-green-500 text-green-500 text-xs"
+                                ? "border-yellow-500 text-yellow-400 text-xs"
+                                : "border-emerald-500 text-emerald-400 text-xs"
                             }
                           >
                             {entry.arrival_status === "on_my_way"
@@ -410,7 +518,7 @@ export function StaffDashboard() {
                         <Button
                           size="sm"
                           variant="outline"
-                          className="border-green-500 text-green-500 hover:bg-green-500/10"
+                          className="h-10 border-emerald-500 text-emerald-400 hover:bg-emerald-500/10"
                           aria-label={`Mark ${entry.customer_name} as here`}
                           onClick={() =>
                             handleAction(
@@ -425,7 +533,7 @@ export function StaffDashboard() {
                       )}
                     <Button
                       size="sm"
-                      className="btn-gold"
+                      className="h-10 btn-gold"
                       aria-label={`Call ${entry.customer_name}`}
                       onClick={() =>
                         handleAction(
@@ -443,16 +551,17 @@ export function StaffDashboard() {
                     <Button
                       size="sm"
                       variant="outline"
-                      className="border-yellow-600 text-yellow-600 hover:bg-yellow-600/10"
-                      aria-label={`Skip ${entry.customer_name}`}
+                      className="h-10 border-yellow-500 text-yellow-400 hover:bg-yellow-500/10"
+                      aria-label={`Move ${entry.customer_name} back in line`}
+                      disabled={waitingEntries.length <= 1}
                       onClick={() => setSkippingEntry(entry)}
                     >
-                      Skip
+                      Move Back
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      className="border-destructive text-destructive hover:bg-destructive/10"
+                      className="h-10 border-destructive text-destructive hover:bg-destructive/10"
                       aria-label={`Remove ${entry.customer_name}`}
                       onClick={() => setRemovingEntry(entry)}
                     >
@@ -464,7 +573,7 @@ export function StaffDashboard() {
             ))}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Change PIN Dialog */}
       <ChangePinDialog
@@ -475,22 +584,39 @@ export function StaffDashboard() {
       {/* Complete Cut Confirmation */}
       <AlertDialog
         open={!!completingEntry}
-        onOpenChange={() => setCompletingEntry(null)}
+        onOpenChange={(open) => {
+          if (!open && actionLoading !== "complete") setCompletingEntry(null);
+        }}
       >
         <AlertDialogContent className="bg-card border-border">
           <AlertDialogHeader>
-            <AlertDialogTitle>Mark as done?</AlertDialogTitle>
+            <AlertDialogTitle>Mark cut as done?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will complete <span className="font-semibold text-foreground">{completingEntry?.customer_name}</span>&apos;s{" "}
-              <span className="font-semibold text-foreground">{completingEntry?.services?.name}</span> and remove them from the queue.
+              This will complete{" "}
+              <span className="font-semibold text-foreground">
+                {completingEntry?.customer_name}
+              </span>
+              &apos;s{" "}
+              <span className="font-semibold text-foreground">
+                {completingEntry?.services?.name}
+              </span>
+              , log the cut, and clear their phone number.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-green-600 hover:bg-green-700 text-white"
+            <AlertDialogCancel
+              className="border-border"
               disabled={actionLoading === "complete"}
-              onClick={() => handleCompleteCut()}
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-emerald-700 hover:bg-emerald-800 text-white"
+              disabled={actionLoading === "complete"}
+              onClick={(e) => {
+                e.preventDefault();
+                handleCompleteCut();
+              }}
             >
               {actionLoading === "complete" ? "Completing..." : "Done"}
             </AlertDialogAction>
@@ -498,32 +624,90 @@ export function StaffDashboard() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Skip Confirmation Dialog */}
+      {/* In-Chair No-Show Confirmation */}
       <AlertDialog
-        open={!!skippingEntry}
-        onOpenChange={() => setSkippingEntry(null)}
+        open={!!noShowEntry}
+        onOpenChange={(open) => {
+          if (!open && actionLoading !== "no-show") setNoShowEntry(null);
+        }}
       >
         <AlertDialogContent className="bg-card border-border">
           <AlertDialogHeader>
-            <AlertDialogTitle>Skip this person?</AlertDialogTitle>
+            <AlertDialogTitle>Mark as no-show?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will skip <span className="font-semibold text-foreground">{skippingEntry?.customer_name}</span> and remove them from the queue.
+              This will clear{" "}
+              <span className="font-semibold text-foreground">
+                {noShowEntry?.customer_name}
+              </span>{" "}
+              from the chair without logging a completed haircut.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border">Cancel</AlertDialogCancel>
+            <AlertDialogCancel
+              className="border-border"
+              disabled={actionLoading === "no-show"}
+            >
+              Cancel
+            </AlertDialogCancel>
             <AlertDialogAction
-              className="bg-yellow-600 hover:bg-yellow-700 text-black"
-              disabled={actionLoading === "skip"}
-              onClick={() => {
-                if (!skippingEntry) return;
-                handleAction(
-                  () => skipEntry(skippingEntry.id),
-                  "skip"
-                ).then(() => setSkippingEntry(null));
+              className="bg-red-700 hover:bg-red-800 text-white"
+              disabled={actionLoading === "no-show"}
+              onClick={async (e) => {
+                e.preventDefault();
+                if (!noShowEntry) return;
+                const ok = await handleAction(
+                  () => markNoShow(noShowEntry.id),
+                  "no-show"
+                );
+                if (ok) setNoShowEntry(null);
               }}
             >
-              {actionLoading === "skip" ? "Skipping..." : "Skip"}
+              {actionLoading === "no-show" ? "Clearing..." : "Mark No-Show"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Move Back (Skip) Confirmation Dialog */}
+      <AlertDialog
+        open={!!skippingEntry}
+        onOpenChange={(open) => {
+          if (!open && actionLoading !== "skip") setSkippingEntry(null);
+        }}
+      >
+        <AlertDialogContent className="bg-card border-border">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Move back in line?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This will move{" "}
+              <span className="font-semibold text-foreground">
+                {skippingEntry?.customer_name}
+              </span>{" "}
+              back 2 spots in the waiting queue so the next ready customer can
+              go first.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="border-border"
+              disabled={actionLoading === "skip"}
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="btn-gold"
+              disabled={actionLoading === "skip"}
+              onClick={async (e) => {
+                e.preventDefault();
+                if (!skippingEntry) return;
+                const ok = await handleAction(
+                  () => skipEntry(skippingEntry.id),
+                  "skip"
+                );
+                if (ok) setSkippingEntry(null);
+              }}
+            >
+              {actionLoading === "skip" ? "Moving..." : "Move Back"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -532,26 +716,40 @@ export function StaffDashboard() {
       {/* Remove Confirmation Dialog */}
       <AlertDialog
         open={!!removingEntry}
-        onOpenChange={() => setRemovingEntry(null)}
+        onOpenChange={(open) => {
+          if (!open && actionLoading !== "remove") setRemovingEntry(null);
+        }}
       >
         <AlertDialogContent className="bg-card border-border">
           <AlertDialogHeader>
             <AlertDialogTitle>Remove from queue?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will remove <span className="font-semibold text-foreground">{removingEntry?.customer_name}</span> from the queue. This can&apos;t be undone.
+              This will permanently remove{" "}
+              <span className="font-semibold text-foreground">
+                {removingEntry?.customer_name}
+              </span>{" "}
+              from the queue and clear their phone number. This can&apos;t be
+              undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive hover:bg-destructive/90 text-destructive-foreground"
+            <AlertDialogCancel
+              className="border-border"
               disabled={actionLoading === "remove"}
-              onClick={() => {
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-700 hover:bg-red-800 text-white"
+              disabled={actionLoading === "remove"}
+              onClick={async (e) => {
+                e.preventDefault();
                 if (!removingEntry) return;
-                handleAction(
+                const ok = await handleAction(
                   () => removeEntry(removingEntry.id),
                   "remove"
-                ).then(() => setRemovingEntry(null));
+                );
+                if (ok) setRemovingEntry(null);
               }}
             >
               {actionLoading === "remove" ? "Removing..." : "Remove"}
@@ -559,35 +757,52 @@ export function StaffDashboard() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
       {/* Close Shop Confirmation Dialog */}
       <AlertDialog
         open={showCloseConfirm}
-        onOpenChange={() => setShowCloseConfirm(false)}
+        onOpenChange={(open) => {
+          if (!open && actionLoading !== "toggle") setShowCloseConfirm(false);
+        }}
       >
         <AlertDialogContent className="bg-card border-border">
           <AlertDialogHeader>
-            <AlertDialogTitle>Close the shop?</AlertDialogTitle>
+            <AlertDialogTitle>Close the walk-in queue?</AlertDialogTitle>
             <AlertDialogDescription>
-              There {activeCount === 1 ? "is" : "are"} still <span className="font-semibold text-foreground">{activeCount} {activeCount === 1 ? "person" : "people"}</span> in the queue. Closing the shop will <span className="font-semibold text-destructive">remove all entries</span> from the queue.
+              There{" "}
+              {waitingEntries.length === 1 ? "is" : "are"} still{" "}
+              <span className="font-semibold text-foreground">
+                {waitingEntries.length}{" "}
+                {waitingEntries.length === 1 ? "person" : "people"} waiting
+              </span>
+              . Closing the queue stops new walk-ins and clears the waiting
+              list (cuts already in the chair stay active until marked Done).
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-red-600 hover:bg-red-700 text-white"
+            <AlertDialogCancel
+              className="border-border"
               disabled={actionLoading === "toggle"}
-              onClick={() => {
-                handleAction(
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-700 hover:bg-red-800 text-white"
+              disabled={actionLoading === "toggle"}
+              onClick={async (e) => {
+                e.preventDefault();
+                const ok = await handleAction(
                   () => toggleShopOpen(shopSettings.id, false),
                   "toggle"
-                ).then(() => setShowCloseConfirm(false));
+                );
+                if (ok) setShowCloseConfirm(false);
               }}
             >
-              {actionLoading === "toggle" ? "Closing..." : "Close Shop"}
+              {actionLoading === "toggle" ? "Closing..." : "Close Queue"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </main>
   );
 }

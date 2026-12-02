@@ -40,8 +40,8 @@ export function ChangePinDialog({ open, onClose }: ChangePinDialogProps) {
     e.preventDefault();
     setError("");
 
-    if (newPin.length < 6) {
-      setError("New PIN must be at least 6 digits");
+    if (!/^\d{6}$/.test(newPin)) {
+      setError("New PIN must be exactly 6 numeric digits");
       return;
     }
 
@@ -79,7 +79,7 @@ export function ChangePinDialog({ open, onClose }: ChangePinDialogProps) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) handleClose(); }}>
       <DialogContent className="bg-card border-border max-w-sm">
         <DialogHeader>
           <DialogTitle className="text-gold">
@@ -89,68 +89,101 @@ export function ChangePinDialog({ open, onClose }: ChangePinDialogProps) {
 
         {success ? (
           <div className="space-y-4">
-            <div className="bg-green-500/10 border border-green-500/30 rounded-lg p-4">
-              <p className="text-green-500 font-medium text-sm">
+            <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg p-4">
+              <p className="text-emerald-400 font-medium text-sm">
                 PIN changed successfully
               </p>
               <p className="text-xs text-muted-foreground mt-1">
-                All staff will need to use the new PIN
+                All other staff and kiosk sessions have been signed out and will
+                require the new 6-digit PIN.
               </p>
             </div>
-            <Button
-              className="w-full btn-gold"
-              onClick={handleClose}
-            >
+            <Button className="w-full h-11 btn-gold" onClick={handleClose}>
               Done
             </Button>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">
-              <label className="text-sm text-muted-foreground">
+              <label
+                htmlFor="change-pin-current"
+                className="text-sm text-muted-foreground"
+              >
                 Current PIN
               </label>
               <Input
+                id="change-pin-current"
                 type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoComplete="current-password"
                 value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value)}
-                placeholder="Enter current PIN"
+                onChange={(e) =>
+                  setCurrentPin(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                placeholder="Current PIN"
                 className="h-12 text-center text-lg tracking-[0.3em] bg-secondary border-border"
               />
             </div>
 
             <div className="space-y-2">
-              <label className="text-sm text-muted-foreground">New PIN</label>
+              <label
+                htmlFor="change-pin-new"
+                className="text-sm text-muted-foreground"
+              >
+                New PIN (exactly 6 digits)
+              </label>
               <Input
+                id="change-pin-new"
                 type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoComplete="new-password"
                 value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
-                placeholder="Enter new PIN"
+                onChange={(e) =>
+                  setNewPin(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                placeholder="6-digit PIN"
                 className="h-12 text-center text-lg tracking-[0.3em] bg-secondary border-border"
               />
             </div>
 
             <div className="space-y-2">
-              <label className="text-sm text-muted-foreground">
+              <label
+                htmlFor="change-pin-confirm"
+                className="text-sm text-muted-foreground"
+              >
                 Confirm New PIN
               </label>
               <Input
+                id="change-pin-confirm"
                 type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoComplete="new-password"
                 value={confirmPin}
-                onChange={(e) => setConfirmPin(e.target.value)}
-                placeholder="Confirm new PIN"
+                onChange={(e) =>
+                  setConfirmPin(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                placeholder="Re-enter 6-digit PIN"
                 className="h-12 text-center text-lg tracking-[0.3em] bg-secondary border-border"
               />
             </div>
 
             {error && (
-              <p className="text-destructive text-sm text-center">{error}</p>
+              <p
+                role="alert"
+                aria-live="polite"
+                className="text-destructive text-sm text-center font-medium"
+              >
+                {error}
+              </p>
             )}
 
             <Button
               type="submit"
               className="w-full h-12 btn-gold"
-              disabled={loading || !currentPin || !newPin || !confirmPin}
+              disabled={loading || !currentPin || newPin.length < 6 || confirmPin.length < 6}
             >
               {loading ? "Saving..." : "Change PIN"}
             </Button>

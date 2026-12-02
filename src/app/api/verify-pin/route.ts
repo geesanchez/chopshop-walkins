@@ -1,13 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { createServiceClient } from "@/lib/supabase/server";
-import { hashPin, verifyPin, createSessionToken, verifySessionToken } from "@/lib/pin-hash";
+import {
+  hashPin,
+  isDemoMode,
+  isModernPinHash,
+  verifyPin,
+  createSessionToken,
+  type SessionScope,
+} from "@/lib/pin-hash";
+import { getCurrentPinVersion, hasValidSession } from "@/lib/staff-auth";
+import { demoVerifyPin, getDemoState } from "@/lib/demo-store";
 
 const MAX_ATTEMPTS = 10;
 const WINDOW_MINUTES = 15;
 
 const PinSchema = z.object({
-  pin: z.string().min(1).max(20),
+  pin: z.string().regex(/^\d{4,6}$/, "PIN must be 4–6 digits"),
+  scope: z.enum(["staff", "kiosk"]).optional().default("staff"),
 });
 
 function getClientIp(request: NextRequest): string {
@@ -26,18 +36,14 @@ async function checkRateLimit(
     Date.now() - WINDOW_MINUTES * 60 * 1000
   ).toISOString();
 
-  // Get current attempts for this IP
   const { data } = await supabase
     .from("pin_attempts")
     .select("count, window_start")
     .eq("ip", ip)
     .single();
 
-  if (!data) return false; // No attempts yet
-
-  // If window has expired, not rate limited
+  if (!data) return false;
   if (new Date(data.window_start).toISOString() < windowStart) return false;
-
   return data.count >= MAX_ATTEMPTS;
 }
 
@@ -56,12 +62,10 @@ async function recordAttempt(
     .single();
 
   if (!data || new Date(data.window_start).toISOString() < windowStart) {
-    // New window — upsert with count 1
     await supabase
       .from("pin_attempts")
       .upsert({ ip, count: 1, window_start: new Date().toISOString() });
   } else {
-    // Same window — increment
     await supabase
       .from("pin_attempts")
       .update({ count: data.count + 1 })
@@ -69,38 +73,84 @@ async function recordAttempt(
   }
 }
 
-// Check if existing session cookie is valid
+// Check if existing session cookie for requested scope is valid
 export async function GET(request: NextRequest) {
-  const token = request.cookies.get("staff_session")?.value;
-  if (token && verifySessionToken(token)) {
-    return NextResponse.json({ authenticated: true });
+  const scopeParam = request.nextUrl.searchParams.get("scope");
+  const scope: SessionScope = scopeParam === "kiosk" ? "kiosk" : "staff";
+
+  if (await hasValidSession(request, scope)) {
+    return NextResponse.json({ authenticated: true, scope });
   }
-  return NextResponse.json({ authenticated: false }, { status: 401 });
+  return NextResponse.json({ authenticated: false, scope }, { status: 401 });
 }
 
 export async function POST(request: NextRequest) {
-  let body;
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ success: false, error: "Invalid request" }, { status: 400 });
-  }
-  const parsed = PinSchema.safeParse(body);
-
-  if (!parsed.success) {
     return NextResponse.json(
-      { success: false, error: "PIN required" },
+      { success: false, error: "Invalid request" },
       { status: 400 }
     );
   }
 
-  const { pin } = parsed.data;
-  const supabase = createServiceClient();
+  const parsed = PinSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { success: false, error: "Enter a valid 4–6 digit PIN" },
+      { status: 400 }
+    );
+  }
+
+  const { pin, scope } = parsed.data;
   const ip = getClientIp(request);
 
-  // Check rate limit
-  const limited = await checkRateLimit(supabase, ip);
-  if (limited) {
+  if (isDemoMode()) {
+    const state = getDemoState();
+    const attempt = state.pinAttempts.get(ip);
+    const now = Date.now();
+    if (
+      attempt &&
+      now - attempt.windowStart < WINDOW_MINUTES * 60_000 &&
+      attempt.count >= MAX_ATTEMPTS
+    ) {
+      return NextResponse.json(
+        { success: false, error: "Too many attempts. Try again in 15 minutes." },
+        { status: 429 }
+      );
+    }
+
+    const { valid, pinVersion } = demoVerifyPin(pin);
+    if (!valid) {
+      if (!attempt || now - attempt.windowStart >= WINDOW_MINUTES * 60_000) {
+        state.pinAttempts.set(ip, { count: 1, windowStart: now });
+      } else {
+        attempt.count += 1;
+      }
+      return NextResponse.json(
+        { success: false, error: "Invalid PIN" },
+        { status: 401 }
+      );
+    }
+
+    state.pinAttempts.delete(ip);
+    const token = createSessionToken(scope, pinVersion);
+    const cookieName = scope === "kiosk" ? "kiosk_session" : "staff_session";
+    const response = NextResponse.json({ success: true, scope });
+    response.cookies.set(cookieName, token, {
+      httpOnly: true,
+      secure: false,
+      sameSite: "strict",
+      path: "/",
+      maxAge: 8 * 60 * 60,
+    });
+    return response;
+  }
+
+  const supabase = createServiceClient();
+
+  if (await checkRateLimit(supabase, ip)) {
     return NextResponse.json(
       { success: false, error: "Too many attempts. Try again in 15 minutes." },
       { status: 429 }
@@ -117,7 +167,14 @@ export async function POST(request: NextRequest) {
 
   if (data?.staff_pin_hash) {
     valid = verifyPin(pin, data.staff_pin_hash);
-  } else if (pin === process.env.STAFF_PIN) {
+    // Transparently upgrade legacy HMAC/SHA256 hash to scrypt on valid login
+    if (valid && !isModernPinHash(data.staff_pin_hash)) {
+      await supabase
+        .from("shop_settings")
+        .update({ staff_pin_hash: hashPin(pin) })
+        .not("id", "is", null);
+    }
+  } else if (process.env.STAFF_PIN && pin === process.env.STAFF_PIN) {
     await supabase
       .from("shop_settings")
       .update({ staff_pin_hash: hashPin(pin) })
@@ -133,18 +190,18 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Clear attempts on success
   await supabase.from("pin_attempts").delete().eq("ip", ip);
 
-  // Set HTTP-only cookie with session token
-  const token = createSessionToken();
-  const response = NextResponse.json({ success: true });
-  response.cookies.set("staff_session", token, {
+  const pinVersion = await getCurrentPinVersion();
+  const token = createSessionToken(scope, pinVersion);
+  const cookieName = scope === "kiosk" ? "kiosk_session" : "staff_session";
+  const response = NextResponse.json({ success: true, scope });
+  response.cookies.set(cookieName, token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "strict",
     path: "/",
-    maxAge: 8 * 60 * 60, // 8 hours
+    maxAge: 8 * 60 * 60,
   });
 
   return response;

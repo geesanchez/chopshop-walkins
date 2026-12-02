@@ -9,32 +9,24 @@ export function KioskClient() {
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
-    fetch("/api/verify-pin")
-      .then((res) => {
-        if (res.ok) {
-          setAuthenticated(true);
-        } else {
-          setAuthenticated(false);
-        }
-      })
-      .catch(() => {
-        setAuthenticated(false);
-      })
-      .finally(() => {
-        setChecking(false);
-      });
+    fetch("/api/verify-pin?scope=kiosk", { cache: "no-store" })
+      .then((res) => setAuthenticated(res.ok))
+      .catch(() => setAuthenticated(false))
+      .finally(() => setChecking(false));
   }, []);
 
   if (checking) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
+      <main id="main-content" className="min-h-screen flex items-center justify-center">
         <p className="text-muted-foreground">Loading...</p>
-      </div>
+      </main>
     );
   }
 
   if (!authenticated) {
-    return <PinGate onAuthenticated={() => setAuthenticated(true)} />;
+    return (
+      <PinGate scope="kiosk" onAuthenticated={() => setAuthenticated(true)} />
+    );
   }
 
   return <KioskForm />;

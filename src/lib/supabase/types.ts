@@ -28,6 +28,7 @@ export interface ShopSettings {
 /** Full row type including sensitive fields — only use server-side */
 export interface ShopSettingsRow extends ShopSettings {
   staff_pin_hash: string | null;
+  pin_version?: number;
 }
 
 export interface QueueEntry {

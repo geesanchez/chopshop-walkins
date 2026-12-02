@@ -1,32 +1,77 @@
-import { supabase } from "@/lib/supabase/client";
-import type { ArrivalStatus } from "@/lib/supabase/types";
+import type { QueueEntry, QueueStatus, ArrivalStatus } from "@/lib/supabase/types";
 
-// ── Public actions (anon key, no PIN needed) ──────────────────────
+// ── Server-verified join actions (never call join_queue RPC from browser) ──
 
-export async function joinQueue(
+export async function joinRemoteQueue(
   customerName: string,
-  serviceId: string,
-  source: "kiosk" | "remote" = "kiosk",
-  arrivalStatus: ArrivalStatus = "here",
-  phone?: string
-) {
-  // Sanitize name: trim, cap length, strip tags
+  serviceId: string
+): Promise<QueueEntry> {
   const safeName = customerName.trim().slice(0, 50).replace(/<[^>]*>/g, "");
   if (!safeName) throw new Error("Name is required");
 
-  const { data, error } = await supabase.rpc("join_queue", {
-    p_customer_name: safeName,
-    p_service_id: serviceId,
-    p_source: source,
-    p_arrival_status: arrivalStatus,
-    p_phone: phone ?? null,
+  const res = await fetch("/api/join/remote", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ customerName: safeName, serviceId }),
   });
 
-  if (error) throw new Error(error.message);
-  return data;
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Could not join queue");
+  return data.entry as QueueEntry;
 }
 
-// ── Staff actions (session cookie verified server-side) ───────────
+export async function joinKioskQueue(
+  customerName: string,
+  serviceId: string
+): Promise<QueueEntry> {
+  const safeName = customerName.trim().slice(0, 50).replace(/<[^>]*>/g, "");
+  if (!safeName) throw new Error("Name is required");
+
+  const res = await fetch("/api/join/kiosk", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ customerName: safeName, serviceId }),
+  });
+
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Could not join queue");
+  return data.entry as QueueEntry;
+}
+
+export interface TicketStatus {
+  id: string;
+  customer_name: string;
+  status: QueueStatus;
+  arrival_status: ArrivalStatus;
+  service_name: string | null;
+  created_at: string;
+}
+
+export async function fetchTicketStatus(entryId: string): Promise<TicketStatus | null> {
+  try {
+    const res = await fetch(`/api/ticket/${encodeURIComponent(entryId)}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return (data.ticket as TicketStatus) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function logoutSession(scope: "staff" | "kiosk" | "all" = "staff") {
+  await fetch("/api/logout", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ scope }),
+  });
+}
+
+// ── Staff actions (staff_session cookie verified server-side) ───────────
 
 async function staffAction(action: string, payload: Record<string, unknown>) {
   const res = await fetch("/api/staff", {
@@ -59,6 +104,14 @@ export async function completeCut(
     source,
     calledAt,
   });
+}
+
+export async function returnToQueue(entryId: string) {
+  await staffAction("return-to-queue", { entryId });
+}
+
+export async function markNoShow(entryId: string) {
+  await staffAction("no-show", { entryId });
 }
 
 export async function skipEntry(entryId: string) {
