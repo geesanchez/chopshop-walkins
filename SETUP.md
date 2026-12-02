@@ -49,13 +49,14 @@ STAFF_PIN=1234
      ('Jesse');
    ```
 8. Click **Run**
+9. For a fresh project, run `supabase/fix-anon-select-exposure.sql`, `supabase/01-pre-deploy-schema.sql`, and `supabase/02-post-deploy-lockdown.sql` in that order. For an existing deployment, follow the [two-step upgrade](README.md#upgrading-an-existing-installation).
 
 ## 5. Enable Realtime
 
 The schema.sql already adds tables to the realtime publication, but verify it:
 
 1. Go to **Database → Replication** in your Supabase dashboard
-2. Under "supabase_realtime", confirm `queue_entries` and `shop_settings` are listed
+2. Under "supabase_realtime", confirm `queue_entries`, `shop_settings`, and `barbers` are listed
 3. If not, click the publication and toggle them on
 
 ## 6. Run the App
@@ -75,10 +76,7 @@ Visit:
 
 1. Push to GitHub
 2. Go to [vercel.com](https://vercel.com) → Import project
-3. Add environment variables:
-   - `NEXT_PUBLIC_SUPABASE_URL`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `STAFF_PIN`
+3. Set the [environment variables](README.md#environment-variables) in Vercel.
 4. Deploy
 
 ## Reference: Shop Hours (for display purposes)

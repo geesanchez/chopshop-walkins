@@ -10,10 +10,24 @@ export const metadata: Metadata = {
 
 export default function TermsPage() {
   return (
-    <div className="min-h-screen bg-background text-foreground px-6 py-12 max-w-2xl mx-auto">
-      <Link href="/" className="text-gold hover:underline text-sm">
-        &larr; Back to home
-      </Link>
+    <main
+      id="main-content"
+      className="min-h-screen bg-background text-foreground px-6 py-10 max-w-2xl mx-auto"
+    >
+      <div className="flex flex-wrap items-center gap-4">
+        <Link
+          href="/"
+          className="inline-flex items-center min-h-11 text-gold hover:underline text-sm"
+        >
+          &larr; Back to queue home
+        </Link>
+        <a
+          href={SHOP.mainSiteUrl}
+          className="inline-flex items-center min-h-11 text-muted-foreground hover:text-gold text-sm"
+        >
+          Main Website
+        </a>
+      </div>
 
       <h1 className="text-3xl font-bold mt-6 mb-2">Terms &amp; Conditions</h1>
       <p className="text-sm text-muted-foreground mb-8">
@@ -136,6 +150,6 @@ export default function TermsPage() {
           </p>
         </section>
       </div>
-    </div>
+    </main>
   );
 }

@@ -1,78 +1,94 @@
 import { NextRequest, NextResponse } from "next/server";
+import { timingSafeStringEqual } from "@/lib/pin-hash";
 import { createServiceClient } from "@/lib/supabase/server";
-import { timingSafeEqual } from "crypto";
 
 const REMOTE_EXPIRE_MINUTES = 30;
-const WAITING_EXPIRE_MINUTES = 120; // 2 hours
+const WAITING_EXPIRE_MINUTES = 120;
 
-function safeCompare(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
+type ServiceClient = ReturnType<typeof createServiceClient>;
 
-export async function GET(request: NextRequest) {
-  const authHeader = request.headers.get("authorization") ?? "";
-  const expected = `Bearer ${process.env.CRON_SECRET}`;
-  if (!safeCompare(authHeader, expected)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-  const supabase = createServiceClient();
-  const now = new Date().toISOString();
-  const remoteCutoff = new Date(Date.now() - REMOTE_EXPIRE_MINUTES * 60 * 1000).toISOString();
-  const waitingCutoff = new Date(Date.now() - WAITING_EXPIRE_MINUTES * 60 * 1000).toISOString();
-
-  // 1. Remove remote "on_my_way" entries that have been waiting over 30 min
-  const { data: remoteExpired } = await supabase
-    .from("queue_entries")
-    .update({ status: "removed", completed_at: now })
-    .eq("status", "waiting")
-    .eq("source", "remote")
-    .eq("arrival_status", "on_my_way")
-    .lt("created_at", remoteCutoff)
-    .select("id");
-
-  // 2. Remove any waiting entries older than 2 hours (they probably left)
-  const { data: waitingExpired } = await supabase
-    .from("queue_entries")
-    .update({ status: "removed", completed_at: now })
-    .eq("status", "waiting")
-    .lt("created_at", waitingCutoff)
-    .select("id");
-
-  // 3. Auto-complete in_progress entries that have been in chair for 2x their service duration
-  const { data: inProgress } = await supabase
+async function completeOverdueCuts(supabase: ServiceClient, now: number) {
+  const { data: inProgress, error } = await supabase
     .from("queue_entries")
     .select("id, called_at, services(duration_minutes)")
     .eq("status", "in_progress")
     .not("called_at", "is", null);
+  if (error) return { count: 0, failed: true };
 
-  let overdueCompleted = 0;
-  if (inProgress) {
-    for (const entry of inProgress) {
-      const duration = (entry.services as unknown as { duration_minutes: number })?.duration_minutes ?? 45;
-      const maxMinutes = duration * 2;
-      const calledAt = new Date(entry.called_at!).getTime();
-      const elapsed = (Date.now() - calledAt) / 60000;
+  let count = 0;
+  let failed = false;
+  for (const entry of inProgress ?? []) {
+    const service = entry.services as unknown as { duration_minutes: number } | null;
+    const duration = service?.duration_minutes ?? 45;
+    if (!entry.called_at) continue;
+    const elapsed = (now - new Date(entry.called_at).getTime()) / 60_000;
+    if (elapsed <= duration * 2) continue;
 
-      if (elapsed > maxMinutes) {
-        const { error: updateErr } = await supabase
-          .from("queue_entries")
-          .update({ status: "completed", completed_at: now })
-          .eq("id", entry.id);
-        if (updateErr) {
-          console.error(`[cleanup] Failed to auto-complete entry ${entry.id}: ${updateErr.message}`);
-        } else {
-          overdueCompleted++;
-        }
-      }
+    const { data: completed, error: completionError } = await supabase.rpc("complete_cut", {
+      p_entry_id: entry.id,
+      p_called_at: entry.called_at,
+    });
+    if (completionError) {
+      failed = true;
+    } else if (completed === true) {
+      count++;
     }
   }
+  return { count, failed };
+}
 
-  return NextResponse.json({
-    remoteExpired: remoteExpired?.length ?? 0,
-    waitingExpired: waitingExpired?.length ?? 0,
-    overdueCompleted,
-  });
+function cleanupUnavailable() {
+  console.error("[cleanup] One or more cleanup operations failed");
+  return NextResponse.json({ error: "Cleanup temporarily unavailable" }, { status: 503 });
+}
+
+export async function GET(request: NextRequest) {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) {
+    console.error("[cleanup] CRON_SECRET environment variable is not configured");
+    return NextResponse.json({ error: "Server misconfiguration" }, { status: 500 });
+  }
+
+  const authHeader = request.headers.get("authorization") ?? "";
+  if (!timingSafeStringEqual(authHeader, "Bearer " + cronSecret)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  try {
+    const supabase = createServiceClient();
+    const now = Date.now();
+    const expiredEntry = { status: "removed", completed_at: new Date(now).toISOString(), phone: null };
+    const remoteCutoff = new Date(now - REMOTE_EXPIRE_MINUTES * 60_000).toISOString();
+    const waitingCutoff = new Date(now - WAITING_EXPIRE_MINUTES * 60_000).toISOString();
+
+    const { data: remoteExpired, error: remoteError } = await supabase
+      .from("queue_entries")
+      .update(expiredEntry)
+      .eq("status", "waiting")
+      .eq("source", "remote")
+      .eq("arrival_status", "on_my_way")
+      .lt("created_at", remoteCutoff)
+      .select("id");
+
+    const { data: waitingExpired, error: waitingError } = await supabase
+      .from("queue_entries")
+      .update(expiredEntry)
+      .eq("status", "waiting")
+      .lt("created_at", waitingCutoff)
+      .select("id");
+
+    const { count: overdueCompleted, failed: completionFailed } = await completeOverdueCuts(supabase, now);
+    const { error: authCleanupError } = await supabase.rpc("cleanup_auth_records", {});
+    if (remoteError || waitingError || completionFailed || authCleanupError) {
+      return cleanupUnavailable();
+    }
+
+    return NextResponse.json({
+      remoteExpired: remoteExpired?.length ?? 0,
+      waitingExpired: waitingExpired?.length ?? 0,
+      overdueCompleted,
+    });
+  } catch {
+    return cleanupUnavailable();
+  }
 }

@@ -5,7 +5,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   alternates: { canonical: "/join" },
-  title: "Join the Walk-in Queue — The Chop Shop, Watsonville CA",
+  title: "Join the Walk-in Queue",
   description:
     "Join The Chop Shop walk-in queue from your phone. Skip the wait at our Watsonville barbershop — get in line before you arrive.",
   openGraph: {

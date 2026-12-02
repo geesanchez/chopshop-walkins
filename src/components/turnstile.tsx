@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 
 declare global {
   interface Window {
@@ -27,19 +28,24 @@ interface TurnstileProps {
   onExpire?: () => void;
 }
 
+
 export function Turnstile({ onVerify, onExpire }: TurnstileProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<string | null>(null);
   const onVerifyRef = useRef(onVerify);
   const onExpireRef = useRef(onExpire);
 
-  // Keep refs in sync without triggering re-renders
   useEffect(() => {
     onVerifyRef.current = onVerify;
     onExpireRef.current = onExpire;
   });
 
   useEffect(() => {
+    if (IS_DEMO_CLIENT) {
+      onVerifyRef.current("demo-turnstile-token");
+      return;
+    }
+
     const container = containerRef.current;
     if (!container) return;
 
@@ -50,8 +56,6 @@ export function Turnstile({ onVerify, onExpire }: TurnstileProps) {
 
     function renderWidget() {
       if (!window.turnstile || !container) return;
-
-      // Don't re-render if already rendered
       if (widgetIdRef.current) return;
 
       widgetIdRef.current = window.turnstile.render(container, {
@@ -83,7 +87,16 @@ export function Turnstile({ onVerify, onExpire }: TurnstileProps) {
         widgetIdRef.current = null;
       }
     };
-  }, []); // Run once on mount only
+  }, []);
+
+  if (IS_DEMO_CLIENT) {
+    return (
+      <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-center text-xs text-emerald-300">
+        Local demo mode active — enter any 10-digit number and use code{" "}
+        <strong>123456</strong>
+      </div>
+    );
+  }
 
   return <div ref={containerRef} className="flex justify-center" />;
 }
