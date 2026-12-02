@@ -6,6 +6,7 @@ import { useCountdown } from "@/hooks/use-countdown";
 import {
   joinRemoteQueue,
   fetchTicketStatus,
+  PhoneVerificationRequired,
   type TicketStatus,
 } from "@/lib/queue-actions";
 import { Button } from "@/components/ui/button";
@@ -20,23 +21,13 @@ import { Turnstile } from "@/components/turnstile";
 type Step = "name" | "phone" | "verify" | "service" | "confirmation";
 
 const ACTIVE_TICKET_KEY = "chopshop_active_ticket_v1";
+const TICKET_RETRY_MS = 5000;
 
-interface SavedTicket {
-  id: string;
-  customer_name: string;
-  service_name?: string;
-  savedAt: number;
-}
+type TicketLookup = TicketStatus | "missing" | "unavailable" | null;
 
-function saveTicket(entry: QueueEntry, serviceName?: string) {
+function saveTicket(id: string) {
   try {
-    const payload: SavedTicket = {
-      id: entry.id,
-      customer_name: entry.customer_name,
-      service_name: serviceName,
-      savedAt: Date.now(),
-    };
-    localStorage.setItem(ACTIVE_TICKET_KEY, JSON.stringify(payload));
+    localStorage.setItem(ACTIVE_TICKET_KEY, JSON.stringify({ id }));
   } catch {
     // Ignore storage quota / private mode errors
   }
@@ -73,6 +64,7 @@ export function RemoteJoin() {
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [verifiedPhone, setVerifiedPhone] = useState("");
+  const [verificationComplete, setVerificationComplete] = useState(false);
   const [code, setCode] = useState("");
   const [sendingCode, setSendingCode] = useState(false);
   const [verifyingCode, setVerifyingCode] = useState(false);
@@ -81,71 +73,67 @@ export function RemoteJoin() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<QueueEntry | null>(null);
-  const [terminalTicket, setTerminalTicket] = useState<TicketStatus | null>(null);
+  const [ticketLookup, setTicketLookup] = useState<TicketLookup>(null);
   const [restoredBarberName, setRestoredBarberName] = useState<string | null>(null);
-  const [checkingTicket, setCheckingTicket] = useState(false);
+  const [restoreState, setRestoreState] = useState<"checking" | "unavailable" | "done">("checking");
   const [justJoined, setJustJoined] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileAttempt, setTurnstileAttempt] = useState(0);
   const [demoHint, setDemoHint] = useState<string | null>(null);
 
   // Restore active queue ticket across page refreshes / mobile tab eviction
   useEffect(() => {
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let savedId: string | undefined;
+    try {
+      const raw = localStorage.getItem(ACTIVE_TICKET_KEY);
+      if (raw) savedId = (JSON.parse(raw) as { id?: string } | null)?.id;
+    } catch {
+      // Unreadable storage should never prevent ordering.
+    }
+
     async function restore() {
-      let raw: string | null = null;
+      if (typeof savedId !== "string" || !savedId) {
+        setRestoreState("done");
+        return;
+      }
       try {
-        raw = localStorage.getItem(ACTIVE_TICKET_KEY);
+        const ticket = await fetchTicketStatus(savedId);
+        if (!active) return;
+        if (!ticket || ticket.status === "completed") {
+          clearSavedTicket();
+        }
+        if (ticket) {
+          setResult({
+            id: ticket.id,
+            customer_name: ticket.customer_name,
+            service_id: "",
+            status: ticket.status,
+            arrival_status: ticket.arrival_status,
+            position: 0,
+            source: "remote",
+            phone: null,
+            assigned_barber_id: null,
+            created_at: ticket.created_at,
+            called_at: null,
+            completed_at: null,
+          });
+          setRestoredBarberName(ticket.barber_name);
+          setTicketLookup(ticket);
+          setStep("confirmation");
+        }
+        setRestoreState("done");
       } catch {
-        return;
-      }
-      if (!raw) return;
-
-      let saved: SavedTicket;
-      try {
-        saved = JSON.parse(raw) as SavedTicket;
-      } catch {
-        clearSavedTicket();
-        return;
-      }
-
-      // Expire local saved tickets older than 6 hours
-      if (!saved?.id || Date.now() - saved.savedAt > 6 * 60 * 60_000) {
-        clearSavedTicket();
-        return;
-      }
-
-      const ticket = await fetchTicketStatus(saved.id);
-      if (!active) return;
-
-      if (!ticket) {
-        clearSavedTicket();
-        return;
-      }
-
-      const restoredEntry: QueueEntry = {
-        id: ticket.id,
-        customer_name: ticket.customer_name,
-        service_id: "",
-        status: ticket.status,
-        arrival_status: ticket.arrival_status,
-        position: 0,
-        source: "remote",
-        phone: null,
-        assigned_barber_id: null,
-        created_at: ticket.created_at,
-        called_at: null,
-        completed_at: null,
-      };
-      setResult(restoredEntry);
-      setRestoredBarberName(ticket.barber_name ?? null);
-      setStep("confirmation");
-      if (ticket.status !== "waiting" && ticket.status !== "in_progress") {
-        setTerminalTicket(ticket);
+        if (!active) return;
+        setRestoreState("unavailable");
+        retryTimer = setTimeout(restore, TICKET_RETRY_MS);
       }
     }
-    restore().catch(() => {});
+    void restore();
     return () => {
       active = false;
+      clearTimeout(retryTimer);
     };
   }, []);
 
@@ -163,11 +151,14 @@ export function RemoteJoin() {
   const serving = result ? isBeingServed(result.id) : false;
   const stillWaiting = place > 0;
   const liveEntry = result ? queue.find((e) => e.id === result.id) : null;
-  const isOnMyWay = liveEntry?.arrival_status === "on_my_way";
-  const servingBarberName =
-    getBarberName(liveEntry?.assigned_barber_id ?? result?.assigned_barber_id) ??
-    terminalTicket?.barber_name ??
-    restoredBarberName;
+  const isOnMyWay = (liveEntry?.arrival_status ?? result?.arrival_status) === "on_my_way";
+  const confirmedTicket = typeof ticketLookup === "object" ? ticketLookup : null;
+  const ticketIsTerminal = ticketLookup === "missing" ||
+    (confirmedTicket !== null && confirmedTicket.status !== "waiting" &&
+      confirmedTicket.status !== "in_progress");
+  const servingBarberName = liveEntry
+    ? getBarberName(liveEntry.assigned_barber_id)
+    : confirmedTicket?.barber_name ?? restoredBarberName;
   const countdown = useCountdown(waitMinutes);
 
   // When an active confirmed ticket disappears from live queue, look up exact status (completed vs removed)
@@ -178,31 +169,38 @@ export function RemoteJoin() {
       stillWaiting ||
       serving ||
       justJoined ||
-      loading
+      loading ||
+      ticketIsTerminal
     ) {
       return;
     }
 
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const ticketId = result.id;
     async function resolveStatus() {
-      setCheckingTicket(true);
-      const ticket = await fetchTicketStatus(result!.id);
-      if (!active) return;
-      if (ticket) {
-        setTerminalTicket(ticket);
-        if (ticket.status === "completed") {
+      try {
+        const ticket = await fetchTicketStatus(ticketId);
+        if (!active) return;
+        setTicketLookup(ticket ?? "missing");
+        if (!ticket || ticket.status === "completed") {
           clearSavedTicket();
         }
+        if (ticket?.status === "waiting" || ticket?.status === "in_progress") {
+          retryTimer = setTimeout(resolveStatus, TICKET_RETRY_MS);
+        }
+      } catch {
+        if (!active) return;
+        setTicketLookup("unavailable");
+        retryTimer = setTimeout(resolveStatus, TICKET_RETRY_MS);
       }
-      setCheckingTicket(false);
     }
-    resolveStatus().catch(() => {
-      if (active) setCheckingTicket(false);
-    });
+    void resolveStatus();
     return () => {
       active = false;
+      clearTimeout(retryTimer);
     };
-  }, [step, result, stillWaiting, serving, justJoined, loading]);
+  }, [step, result, stillWaiting, serving, justJoined, loading, ticketIsTerminal]);
 
   const resetAll = useCallback(() => {
     clearSavedTicket();
@@ -210,16 +208,29 @@ export function RemoteJoin() {
     setName("");
     setPhone("");
     setVerifiedPhone("");
+    setVerificationComplete(false);
     setCode("");
     setSelectedService(null);
     setResult(null);
-    setTerminalTicket(null);
+    setTicketLookup(null);
     setRestoredBarberName(null);
     setJustJoined(false);
     setError("");
     setTurnstileToken("");
     setDemoHint(null);
   }, []);
+
+  if (restoreState !== "done") {
+    return (
+      <main id="main-content" className="min-h-screen flex items-center justify-center p-6 text-center">
+        <p role="status" className="text-muted-foreground">
+          {restoreState === "unavailable"
+            ? "Couldn’t reconnect to your queue ticket. Retrying…"
+            : "Checking for an active queue ticket…"}
+        </p>
+      </main>
+    );
+  }
 
   if (loading && !shopSettings) {
     return (
@@ -350,8 +361,8 @@ export function RemoteJoin() {
 
   // Confirmation — live updating + refresh-safe
   if (step === "confirmation" && result) {
-    const isCompleted = terminalTicket?.status === "completed";
-    const syncingAfterJoin = justJoined && !stillWaiting && !serving;
+    const isCompleted = confirmedTicket?.status === "completed";
+    const syncingTicket = !stillWaiting && !serving && !ticketIsTerminal;
 
     return (
       <main
@@ -380,12 +391,14 @@ export function RemoteJoin() {
         )}
 
         <div aria-live="polite" aria-atomic="true" className="w-full flex flex-col items-center gap-5">
-          {syncingAfterJoin || checkingTicket ? (
+          {syncingTicket ? (
             <>
               <h1 className="text-2xl font-bold text-gold">You&apos;re in line!</h1>
               <p className="text-lg">{result.customer_name}</p>
               <p className="text-sm text-muted-foreground">
-                Syncing your live position...
+                {ticketLookup === "unavailable"
+                  ? "Couldn’t refresh your ticket. Retrying…"
+                  : "Syncing your live position…"}
               </p>
             </>
           ) : stillWaiting ? (
@@ -568,6 +581,7 @@ export function RemoteJoin() {
     }
     setSendingCode(true);
     setError("");
+    setTurnstileToken("");
 
     try {
       const res = await fetch("/api/send-code", {
@@ -584,12 +598,14 @@ export function RemoteJoin() {
       }
 
       setVerifiedPhone(data.phone);
+      setVerificationComplete(false);
       setDemoHint(data.demoCode ? `Demo SMS code: ${data.demoCode}` : null);
       setResendCooldown(30);
       setStep("verify");
     } catch {
       setError("Network error — please try again.");
     } finally {
+      setTurnstileAttempt((attempt) => attempt + 1);
       setSendingCode(false);
     }
   }
@@ -613,6 +629,7 @@ export function RemoteJoin() {
         return;
       }
 
+      setVerificationComplete(true);
       setStep("service");
     } catch {
       setError("Network error — please try again.");
@@ -628,15 +645,22 @@ export function RemoteJoin() {
 
     try {
       const entry = await joinRemoteQueue(name.trim(), selectedService.id);
-      saveTicket(entry, selectedService.name);
+      saveTicket(entry.id);
       setJustJoined(true);
       setResult(entry);
-      setTerminalTicket(null);
+      setTicketLookup(null);
       setStep("confirmation");
       await refetch();
       setJustJoined(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
+      if (err instanceof PhoneVerificationRequired) {
+        setVerificationComplete(false);
+        setVerifiedPhone("");
+        setCode("");
+        setTurnstileToken("");
+        setStep("phone");
+      }
       setJustJoined(false);
     } finally {
       setSubmitting(false);
@@ -700,14 +724,14 @@ export function RemoteJoin() {
             autoFocus
             onKeyDown={(e) => {
               if (e.key === "Enter" && name.trim()) {
-                setStep(verifiedPhone ? "service" : "phone");
+                setStep(verificationComplete ? "service" : "phone");
               }
             }}
           />
           <Button
             className="w-full h-14 text-lg btn-gold"
             disabled={!name.trim()}
-            onClick={() => setStep(verifiedPhone ? "service" : "phone")}
+            onClick={() => setStep(verificationComplete ? "service" : "phone")}
           >
             Next
           </Button>
@@ -777,6 +801,7 @@ export function RemoteJoin() {
           </p>
 
           <Turnstile
+            key={turnstileAttempt}
             onVerify={setTurnstileToken}
             onExpire={() => setTurnstileToken("")}
           />
@@ -874,6 +899,8 @@ export function RemoteJoin() {
                 setCode("");
                 setError("");
                 setVerifiedPhone("");
+                setVerificationComplete(false);
+                setTurnstileToken("");
                 setStep("phone");
               }}
             >
@@ -886,11 +913,8 @@ export function RemoteJoin() {
               onClick={() => {
                 setCode("");
                 setError("");
-                if (turnstileToken) {
-                  handleSendCode();
-                } else {
-                  setStep("phone");
-                }
+                setTurnstileToken("");
+                setStep("phone");
               }}
             >
               {resendCooldown > 0

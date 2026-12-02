@@ -73,7 +73,7 @@ This checklist is specific to the PIN-based auth model used by this project. Run
 - [ ] RLS is enabled on all tables (`services`, `barbers`, `shop_settings`, `queue_entries`, `cut_history`)
 - [ ] Anon key policies are SELECT-only on all tables
 - [ ] `join_queue()` function is `SECURITY DEFINER` with proper cap and open-status checks
-- [ ] `pin_attempts` and `sms_attempts` tables exist for rate limiting
+- [ ] The service-role-only rate-limit and verified-join RPCs are installed by `01-pre-deploy-schema.sql`
 
 ---
 
@@ -83,32 +83,26 @@ This project uses a custom HMAC-based session token instead of Supabase Auth or 
 
 ### How It Works
 
-1. **PIN Verification** -- Staff submits a PIN via `/api/verify-pin`. The PIN is compared against the salted HMAC-SHA256 hash stored in `shop_settings.staff_pin_hash` using `timingSafeEqual`.
-
-2. **Token Creation** -- On successful PIN verification, `createSessionToken()` generates a 32-byte random token and signs it with HMAC-SHA256 using the `SESSION_SECRET` environment variable. The format is `{random_hex}.{signature_hex}`.
-
-3. **Cookie Storage** -- The token is stored in an HTTP-only cookie with these flags:
+1. `/api/verify-pin` reads the stored PIN hash and `pin_version` together. It issues a session for the authenticated version.
+2. `createSessionToken()` signs the scope, PIN version, expiry, and a random identifier with HMAC-SHA256 using `SESSION_SECRET`.
+3. `staff_session` and `kiosk_session` use these cookie flags.
    - `httpOnly: true` -- inaccessible to JavaScript
    - `secure: true` -- HTTPS only (in production)
    - `sameSite: "strict"` -- no cross-site requests
    - `path: "/"` -- available to all routes
    - `maxAge: 28800` -- 8-hour TTL
 
-4. **Token Verification** -- On each staff API request, `verifyStaffRequest()` reads the cookie, splits the token at the `.` delimiter, recomputes the HMAC signature, and compares using `timingSafeEqual`.
+4. Requests must present a valid token for the required scope and current PIN version. An unreadable version rejects the session. PIN rotation conditionally updates the hash and version together, invalidating older sessions.
 
 ### PIN Hashing
 
-PINs are stored in `salt:hash` format where:
-- `salt` is 16 random bytes (hex-encoded)
-- `hash` is `HMAC-SHA256(salt, pin)` (hex-encoded)
-
-Legacy unsalted SHA-256 hashes (no colon separator) are supported for backward compatibility but new PINs always use the salted HMAC format.
+New PIN hashes use scrypt with a random salt. On successful login, legacy SHA-256 and salted HMAC-SHA256 hashes are upgraded conditionally against the authenticated record.
 
 ### Security Properties
 
 - **No timing side-channels** -- All comparisons use `timingSafeEqual`
 - **No replay across environments** -- Tokens are bound to the `SESSION_SECRET`; rotating the secret invalidates all sessions
-- **No session fixation** -- Tokens are generated server-side with `randomBytes(32)`
+- **Session fixation protection** -- Tokens contain a fresh server-generated random identifier
 - **No XSS token theft** -- HTTP-only cookies are inaccessible to client-side JavaScript
 - **No CSRF** -- `sameSite: "strict"` prevents cross-origin cookie sending; staff actions use POST with JSON bodies
 
@@ -122,8 +116,8 @@ Legacy unsalted SHA-256 hashes (no colon separator) are supported for backward c
 |----------------|--------------------------------------|
 | Max attempts   | 10 per window                        |
 | Window         | 15 minutes                           |
-| Key            | Client IP (`x-forwarded-for`)        |
-| Storage        | `pin_attempts` table (Supabase)      |
+| Key            | HMAC digest of the client IP         |
+| Storage        | `auth_attempt_counters` (Supabase)   |
 | Reset          | Cleared on successful authentication |
 
 Implementation: `src/app/api/verify-pin/route.ts`
@@ -132,12 +126,12 @@ Implementation: `src/app/api/verify-pin/route.ts`
 
 | Parameter      | Value                                |
 |----------------|--------------------------------------|
-| Max attempts   | 3 per window                         |
+| Max attempts   | 3 sends and 5 verifications per window |
 | Window         | 15 minutes                           |
-| Key            | Phone number (E.164 format)          |
-| Storage        | `sms_attempts` table (Supabase)      |
+| Key            | Bucket-specific HMAC digest of the normalized phone |
+| Storage        | `auth_attempt_counters` (Supabase)   |
 
-Implementation: `src/app/api/send-code/route.ts`
+The send and verify routes use independent atomic counters. The authorized cleanup cron deletes expired counters and consumed SMS verification IDs.
 
 ### Important Notes
 
@@ -157,19 +151,17 @@ All tables have RLS enabled. The anon key (used by the browser client) can only 
 |------------------|-------------|---------------------------|
 | `services`       | Yes         | No                        |
 | `barbers`        | Yes         | No                        |
-| `shop_settings`  | Yes         | No                        |
-| `queue_entries`  | Yes         | No                        |
-| `cut_history`    | Yes         | No                        |
-| `pin_attempts`   | No          | No (service role only)    |
-| `sms_attempts`   | No          | No (service role only)    |
+| `shop_settings`  | Public status columns | No                |
+| `queue_entries`  | Public queue columns | No                 |
+| `cut_history`    | No          | No                        |
+| `auth_attempt_counters` | No  | No                        |
+| `consumed_sms_verifications` | No | No                     |
 
-All mutations are performed either through:
-- The `join_queue()` SECURITY DEFINER function (customer joins), or
-- The service role key in API routes (staff actions)
+API routes use the service role for mutations. Remote joins consume the signed verification ID and join in the same database transaction. Kiosk joins check a valid kiosk or staff session before joining.
 
 ### The `join_queue()` Function
 
-This PL/pgSQL function runs as `SECURITY DEFINER`, meaning it executes with the privileges of the function owner (typically `postgres`), not the calling user. This is necessary because the anon key cannot INSERT into `queue_entries` directly.
+This function uses a transaction advisory lock to serialize joins and queue reordering. After the [post-deploy lockdown](supabase/02-post-deploy-lockdown.sql), only the service role can execute it.
 
 The function enforces two critical invariants atomically:
 1. **Shop must be open** -- checks `shop_settings.is_open`
@@ -185,8 +177,8 @@ The key is accessed via `process.env.SUPABASE_SERVICE_ROLE_KEY` (no `NEXT_PUBLIC
 
 ### Data Exposure Considerations
 
-- `shop_settings.staff_pin_hash` is readable via the anon key's SELECT policy. While the hash is salted and HMAC-signed, consider adding a column-level security policy or a view that excludes this column from public reads.
-- `queue_entries.phone` is readable via SELECT. If phone number privacy is a concern, consider restricting this column similarly.
+- `supabase/fix-anon-select-exposure.sql` restricts anonymous reads of `shop_settings.staff_pin_hash` and `queue_entries.phone`.
+- Completion, removal, and cleanup clear the phone on terminal queue entries. Twilio failures log only provider error codes and HTTP status.
 
 ---
 

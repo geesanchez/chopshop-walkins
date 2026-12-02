@@ -2,11 +2,18 @@ import {
   createHash,
   createHmac,
   randomBytes,
+  randomUUID,
   scryptSync,
   timingSafeEqual,
 } from "crypto";
 
 export type SessionScope = "staff" | "kiosk";
+
+interface PhoneVerification {
+  phone: string;
+  jti: string;
+  expiresAt: number;
+}
 
 export function isDemoMode(): boolean {
   return (
@@ -66,6 +73,12 @@ export function verifyPin(pin: string, stored: string): boolean {
   }
 }
 
+export function timingSafeStringEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
 // --- Signed token helpers ---
 
 function getSessionSecret(): string {
@@ -73,6 +86,12 @@ function getSessionSecret(): string {
   if (secret) return secret;
   if (isDemoMode()) return "local-demo-only-session-secret-not-for-prod";
   throw new Error("SESSION_SECRET environment variable is required");
+}
+
+export function hashAuthAttemptKey(bucket: string, value: string): string {
+  return createHmac("sha256", getSessionSecret())
+    .update(`auth-attempt:${bucket}:${value}`)
+    .digest("hex");
 }
 
 function signPayload(payload: Record<string, unknown>): string {
@@ -142,15 +161,28 @@ export function createPhoneVerifiedToken(phoneE164: string): string {
     kind: "phone_verified",
     phone: phoneE164,
     exp: Date.now() + PHONE_VERIFY_TTL_MS,
-    jti: randomBytes(12).toString("hex"),
+    jti: randomUUID(),
   });
 }
 
-export function verifyPhoneVerifiedToken(token: string): string | null {
+export function verifyPhoneVerifiedToken(token: string): PhoneVerification | null {
   const payload = parseSignedPayload(token);
-  if (!payload) return null;
-  if (payload.kind !== "phone_verified") return null;
-  if (typeof payload.phone !== "string" || !payload.phone.startsWith("+1")) return null;
-  if (typeof payload.exp !== "number" || payload.exp <= Date.now()) return null;
-  return payload.phone;
+  if (!payload || payload.kind !== "phone_verified") return null;
+  if (typeof payload.phone !== "string" || !/^\+1\d{10}$/.test(payload.phone)) {
+    return null;
+  }
+  if (
+    typeof payload.jti !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(payload.jti)
+  ) {
+    return null;
+  }
+  if (
+    typeof payload.exp !== "number" ||
+    !Number.isSafeInteger(payload.exp) ||
+    payload.exp <= Date.now()
+  ) {
+    return null;
+  }
+  return { phone: payload.phone, jti: payload.jti, expiresAt: payload.exp };
 }

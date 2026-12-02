@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueue } from "@/hooks/use-queue";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 import { useCountdown } from "@/hooks/use-countdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,7 +10,6 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { SHOP } from "@/lib/shop-config";
 
-const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
 function CurrentTime() {
   const [time, setTime] = useState("");

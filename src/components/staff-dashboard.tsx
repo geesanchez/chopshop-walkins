@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 import { useQueue } from "@/hooks/use-queue";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -48,7 +49,6 @@ interface StaffDashboardProps {
   onSignedOut?: () => void;
 }
 
-const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 const CALLING_BARBER_KEY = "chopshop_calling_barber_v1";
 
 function readSavedCallingBarber(): string | null {
@@ -210,14 +210,7 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
   async function handleCompleteCut() {
     if (!completingEntry) return;
     const ok = await handleAction(
-      () =>
-        completeCut(
-          completingEntry.id,
-          completingEntry.customer_name,
-          completingEntry.service_id,
-          completingEntry.source,
-          completingEntry.called_at
-        ),
+      () => completeCut(completingEntry.id),
       "complete"
     );
     if (ok) setCompletingEntry(null);

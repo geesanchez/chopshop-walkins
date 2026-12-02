@@ -1,10 +1,11 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import twilio from "twilio";
 import { verifyStaffRequest } from "@/lib/staff-auth";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isDemoMode } from "@/lib/pin-hash";
 import { getDemoState } from "@/lib/demo-store";
+import { logTwilioError } from "@/lib/twilio-errors";
 
 const CallSchema = z.object({
   action: z.literal("call"),
@@ -25,10 +26,6 @@ const ToggleWalkinBarberSchema = z.object({
 const CompleteSchema = z.object({
   action: z.literal("complete"),
   entryId: z.string().uuid(),
-  customerName: z.string().min(1).max(100),
-  serviceId: z.string().uuid(),
-  source: z.enum(["kiosk", "remote"]),
-  calledAt: z.string().nullable(),
 });
 const EntryActionSchema = z.object({
   action: z.enum(["skip", "remove", "mark-arrived", "return-to-queue", "no-show"]),
@@ -67,9 +64,8 @@ const StaffActionSchema = z.discriminatedUnion("action", [
   AutoCleanupSchema,
 ]);
 
-function dbErr(action: string, err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error(`[staff/${action}] DB error: ${msg}`);
+function dbErr(action: string, error: { code: string }) {
+  console.error(`[staff/${action}] DB error`, { code: error.code });
   return NextResponse.json(
     { error: "Something went wrong. Please try again." },
     { status: 500 }
@@ -127,7 +123,7 @@ function handleDemoStaffAction(data: z.infer<typeof StaffActionSchema>) {
         return NextResponse.json({ error: "Barber not found." }, { status: 404 });
       }
       barber.on_walkins = data.onWalkins;
-      const walkinCount = state.barbers.filter((b) => b.on_walkins).length;
+      const walkinCount = state.barbers.filter((b) => b.is_active && b.on_walkins).length;
       state.settings.active_barbers = Math.max(1, walkinCount);
       state.settings.updated_at = now;
       return NextResponse.json({
@@ -190,25 +186,23 @@ function handleDemoStaffAction(data: z.infer<typeof StaffActionSchema>) {
       return NextResponse.json({ success: true });
     }
     case "skip": {
-      const waiting = state.entries
-        .filter((e) => e.status === "waiting")
-        .sort((a, b) => a.position - b.position);
+      const active = state.entries
+        .filter((entry) => entry.status === "waiting" || entry.status === "in_progress")
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+      const waiting = active.filter((entry) => entry.status === "waiting");
       const idx = waiting.findIndex((e) => e.id === data.entryId);
       if (idx === -1) {
-        return NextResponse.json({ error: "Entry not waiting" }, { status: 404 });
+        return NextResponse.json({ error: "Customer is no longer waiting." }, { status: 409 });
       }
-      if (waiting.length <= 1) {
-        return NextResponse.json({ success: true, moved: false });
-      }
-      // Move entry back 2 spots (or to the back of the waiting list)
+      const targetIdx = Math.min(idx + 2, waiting.length - 1);
       const [item] = waiting.splice(idx, 1);
-      const targetIdx = Math.min(idx + 2, waiting.length);
       waiting.splice(targetIdx, 0, item);
-      const minPos = waiting.reduce((min, e) => Math.min(min, e.position), 1);
-      waiting.forEach((e, i) => {
-        e.position = minPos + i;
+      let waitingIndex = 0;
+      active.forEach((entry, index) => {
+        const reordered = entry.status === "waiting" ? waiting[waitingIndex++] : entry;
+        reordered.position = index + 1;
       });
-      return NextResponse.json({ success: true, moved: true });
+      return NextResponse.json({ success: true, moved: idx !== targetIdx });
     }
     case "remove": {
       const entry = state.entries.find((e) => e.id === data.entryId);
@@ -341,25 +335,20 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Send SMS notification (fire-and-forget — don't block the response)
-      if (updatedEntry.phone && process.env.TWILIO_PHONE_NUMBER) {
-        const twilioClient = twilio(
-          process.env.TWILIO_ACCOUNT_SID,
-          process.env.TWILIO_AUTH_TOKEN
-        );
+      const recipient = updatedEntry.phone;
+      const sender = process.env.TWILIO_PHONE_NUMBER;
+      if (recipient && sender) {
         const smsBody = resolvedBarberName
           ? `Hey ${updatedEntry.customer_name}! ${resolvedBarberName} is ready for you at The Chop Shop. Head to ${resolvedBarberName}'s chair!`
           : `Hey ${updatedEntry.customer_name}! You're up next at The Chop Shop. Head to the chair!`;
-        twilioClient.messages
-          .create({
-            to: updatedEntry.phone,
-            from: process.env.TWILIO_PHONE_NUMBER,
-            body: smsBody,
-          })
-          .catch((smsErr: unknown) => {
-            const msg = smsErr instanceof Error ? smsErr.message : "Unknown error";
-            console.error(`[staff/call] SMS failed: ${msg}`);
-          });
+        after(async () => {
+          try {
+            const client = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+            await client.messages.create({ to: recipient, from: sender, body: smsBody });
+          } catch (error) {
+            logTwilioError("staff/call", error);
+          }
+        });
       }
 
       return NextResponse.json({
@@ -411,73 +400,31 @@ export async function POST(request: NextRequest) {
     }
 
     case "toggle-walkin-barber": {
-      const { error: toggleErr } = await supabase
-        .from("barbers")
-        .update({ on_walkins: data.onWalkins })
-        .eq("id", data.barberId);
-
-      if (toggleErr) return dbErr("toggle-walkin-barber", toggleErr);
-
-      const { count } = await supabase
-        .from("barbers")
-        .select("id", { count: "exact", head: true })
-        .eq("is_active", true)
-        .eq("on_walkins", true);
-
-      const nextActiveBarbers = Math.max(1, count ?? 1);
-      const { error: settingsErr } = await supabase
-        .from("shop_settings")
-        .update({
-          active_barbers: nextActiveBarbers,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", data.settingsId);
-
-      if (settingsErr) return dbErr("toggle-walkin-barber/settings", settingsErr);
-      return NextResponse.json({
-        success: true,
-        activeBarbers: nextActiveBarbers,
+      const { data: activeBarbers, error } = await supabase.rpc("toggle_walkin_barber", {
+        p_barber_id: data.barberId,
+        p_on_walkins: data.onWalkins,
+        p_settings_id: data.settingsId,
       });
+
+      if (error) return dbErr("toggle-walkin-barber", error);
+      if (activeBarbers === null) {
+        return NextResponse.json({ error: "Barber or shop settings not found." }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, activeBarbers });
     }
 
     case "complete": {
-      const now = new Date().toISOString();
-      const { data: completedEntry, error: updateErr } = await supabase
-        .from("queue_entries")
-        .update({
-          status: "completed",
-          completed_at: now,
-          phone: null, // Purge customer phone on completion
-        })
-        .eq("id", data.entryId)
-        .eq("status", "in_progress")
-        .select("customer_name, service_id, assigned_barber_id, source, called_at")
-        .maybeSingle();
+      const { data: completed, error } = await supabase.rpc("complete_cut", {
+        p_entry_id: data.entryId,
+      });
 
-      if (updateErr) return dbErr("complete", updateErr);
-      if (!completedEntry) {
+      if (error) return dbErr("complete", error);
+      if (!completed) {
         return NextResponse.json(
           { error: "Cut was already completed or removed." },
           { status: 409 }
         );
       }
-
-      const historyPayload: Record<string, unknown> = {
-        customer_name: completedEntry.customer_name,
-        service_id: completedEntry.service_id,
-        source: completedEntry.source,
-        started_at: completedEntry.called_at,
-        completed_at: now,
-      };
-      if (completedEntry.assigned_barber_id) {
-        historyPayload.barber_id = completedEntry.assigned_barber_id;
-      }
-
-      const { error: historyErr } = await supabase
-        .from("cut_history")
-        .insert(historyPayload);
-
-      if (historyErr) return dbErr("complete/history", historyErr);
 
       return NextResponse.json({ success: true });
     }
@@ -506,7 +453,7 @@ export async function POST(request: NextRequest) {
     }
 
     case "no-show": {
-      const { error: e } = await supabase
+      const { data: removed, error } = await supabase
         .from("queue_entries")
         .update({
           status: "removed",
@@ -514,48 +461,26 @@ export async function POST(request: NextRequest) {
           phone: null,
         })
         .eq("id", data.entryId)
-        .eq("status", "in_progress");
+        .eq("status", "in_progress")
+        .select("id")
+        .maybeSingle();
 
-      if (e) return dbErr("no-show", e);
+      if (error) return dbErr("no-show", error);
+      if (!removed) {
+        return NextResponse.json({ error: "Entry is no longer in chair." }, { status: 409 });
+      }
       return NextResponse.json({ success: true });
     }
 
     case "skip": {
-      // Move the waiting person back 2 spots (instead of permanently deleting them)
-      const { data: waiting, error: fetchErr } = await supabase
-        .from("queue_entries")
-        .select("id, position")
-        .eq("status", "waiting")
-        .order("position", { ascending: true });
-
-      if (fetchErr) return dbErr("skip", fetchErr);
-      if (!waiting || waiting.length <= 1) {
-        return NextResponse.json({ success: true, moved: false });
-      }
-
-      const idx = waiting.findIndex((e) => e.id === data.entryId);
-      if (idx === -1) {
+      const { data: moved, error } = await supabase.rpc("move_back_queue_entry", {
+        p_entry_id: data.entryId,
+      });
+      if (error?.code === "P0001" && error.message === "Customer is no longer waiting.") {
         return NextResponse.json({ error: "Customer is no longer waiting." }, { status: 409 });
       }
-
-      const reordered = [...waiting];
-      const [item] = reordered.splice(idx, 1);
-      const targetIdx = Math.min(idx + 2, reordered.length);
-      reordered.splice(targetIdx, 0, item);
-
-      const basePos = waiting[0].position;
-      for (let i = 0; i < reordered.length; i++) {
-        const nextPos = basePos + i;
-        if (reordered[i].position !== nextPos) {
-          const { error: posErr } = await supabase
-            .from("queue_entries")
-            .update({ position: nextPos })
-            .eq("id", reordered[i].id);
-          if (posErr) return dbErr("skip", posErr);
-        }
-      }
-
-      return NextResponse.json({ success: true, moved: true });
+      if (error) return dbErr("skip", error);
+      return NextResponse.json({ success: true, moved });
     }
 
     case "remove": {
@@ -666,11 +591,12 @@ export async function POST(request: NextRequest) {
           const elapsed = (Date.now() - calledAt) / 60000;
 
           if (elapsed > duration * 2) {
-            await supabase
-              .from("queue_entries")
-              .update({ status: "completed", completed_at: now, phone: null })
-              .eq("id", entry.id);
-            overdueCompleted++;
+            const { data: completed, error } = await supabase.rpc("complete_cut", {
+              p_entry_id: entry.id,
+              p_called_at: entry.called_at,
+            });
+            if (error) return dbErr("auto-cleanup/complete", error);
+            if (completed) overdueCompleted++;
           }
         }
       }

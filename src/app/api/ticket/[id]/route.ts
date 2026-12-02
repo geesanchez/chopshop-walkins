@@ -32,7 +32,10 @@ export async function GET(
     .eq("id", id)
     .maybeSingle();
 
-  if (error || !data) {
+  if (error) {
+    return NextResponse.json({ error: "Ticket lookup is temporarily unavailable." }, { status: 503 });
+  }
+  if (!data) {
     return NextResponse.json({ error: "Ticket not found" }, { status: 404 });
   }
 

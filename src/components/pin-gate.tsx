@@ -6,13 +6,13 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import Image from "next/image";
 import Link from "next/link";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 
 interface PinGateProps {
   scope?: "staff" | "kiosk";
   onAuthenticated: () => void;
 }
 
-const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
 export function PinGate({ scope = "staff", onAuthenticated }: PinGateProps) {
   const [pin, setPin] = useState("");

@@ -25,7 +25,7 @@ A real-time walk-in queue management system for The Chop Shop barbershop in Wats
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 20.9+
 - A Supabase project
 - A Twilio account (for SMS verification)
 
@@ -46,9 +46,14 @@ NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
 SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
 STAFF_PIN=your_staff_pin
+SESSION_SECRET=your_random_session_secret
+CRON_SECRET=your_random_cron_secret
+NEXT_PUBLIC_TURNSTILE_SITE_KEY=your_turnstile_site_key
+TURNSTILE_SECRET_KEY=your_turnstile_secret_key
 TWILIO_ACCOUNT_SID=your_twilio_account_sid
 TWILIO_AUTH_TOKEN=your_twilio_auth_token
 TWILIO_VERIFY_SERVICE_SID=your_twilio_verify_service_sid
+TWILIO_PHONE_NUMBER=your_twilio_sender_number
 ```
 
 ### Development
@@ -61,16 +66,15 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ### Database Setup
 
-Run the SQL migrations in the Supabase SQL Editor (in order):
+For a fresh installation, apply `supabase/schema.sql` and your seed data, then apply `supabase/fix-anon-select-exposure.sql` and the two scripts below in order before launching the app.
 
-1. `supabase/` — Schema setup scripts for `queue_entries`, `services`, and `shop_settings` tables
-2. `supabase/update-prices-durations.sql` — Sets current service prices and durations
+### Upgrading an existing installation
 
-### Deployment
+1. Wait for the verified PR preview to build. Apply [01-pre-deploy-schema.sql](supabase/01-pre-deploy-schema.sql) in the production Supabase SQL Editor. Verify the added columns, nullable cut-history barber, and Realtime publication. The existing app still needs its original `join_queue` permission at this point.
+2. Deploy the server-verified join routes and confirm the production domains serve that deployment. Reload any kiosk or staff tabs opened before deployment so they load the current app. Staff and kiosk devices can sign back in with the same PIN.
+3. Apply [02-post-deploy-lockdown.sql](supabase/02-post-deploy-lockdown.sql). Verify that only the server role can execute the current join RPC, the sensitive column grants remain restricted, and phone numbers are absent on terminal queue entries.
 
-```bash
-npx vercel --prod
-```
+Both scripts can be rerun. The second script requires the new deployment to be live.
 
 ## Routes
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 import { supabase } from "@/lib/supabase/client";
 import type {
   QueueEntryWithService,
@@ -16,7 +17,6 @@ export interface UseQueueOptions {
   simulateOffline?: boolean;
 }
 
-const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 const STALE_THRESHOLD_MS = 25_000;
 
 export function useQueue(options: UseQueueOptions = {}) {
@@ -28,6 +28,7 @@ export function useQueue(options: UseQueueOptions = {}) {
   const [shopSettings, setShopSettings] = useState<ShopSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [queueUnavailable, setQueueUnavailable] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("connecting");
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
@@ -85,12 +86,14 @@ export function useQueue(options: UseQueueOptions = {}) {
       .order("position", { ascending: true });
 
     if (qErr) {
-      console.error("fetchQueue error:", qErr);
+      console.error("fetchQueue error:", qErr.code);
+      setQueueUnavailable(true);
       setConnectionStatus("reconnecting");
       return;
     }
     if (data) {
       setQueue(data as unknown as QueueEntryWithService[]);
+      setQueueUnavailable(false);
       setLastUpdatedAt(Date.now());
       setConnectionStatus("live");
     }
@@ -158,8 +161,6 @@ export function useQueue(options: UseQueueOptions = {}) {
     if (data) {
       setShopSettings(data);
       setError(null);
-      setLastUpdatedAt(Date.now());
-      setConnectionStatus("live");
     }
   }, []);
 
@@ -265,6 +266,8 @@ export function useQueue(options: UseQueueOptions = {}) {
 
   const isStale =
     simulateOffline ||
+    queueUnavailable ||
+    error !== null ||
     connectionStatus === "offline" ||
     (lastUpdatedAt !== null && nowTick - lastUpdatedAt > STALE_THRESHOLD_MS);
 

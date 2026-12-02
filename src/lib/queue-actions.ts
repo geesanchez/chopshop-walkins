@@ -2,6 +2,8 @@ import type { QueueEntry, QueueStatus, ArrivalStatus } from "@/lib/supabase/type
 
 // ── Server-verified join actions (never call join_queue RPC from browser) ──
 
+export class PhoneVerificationRequired extends Error {}
+
 export async function joinRemoteQueue(
   customerName: string,
   serviceId: string
@@ -17,6 +19,9 @@ export async function joinRemoteQueue(
   });
 
   const data = await res.json();
+  if (res.status === 401 && data.code === "PHONE_VERIFICATION_REQUIRED") {
+    throw new PhoneVerificationRequired(data.error || "Please verify your phone again.");
+  }
   if (!res.ok) throw new Error(data.error || "Could not join queue");
   return data.entry as QueueEntry;
 }
@@ -51,16 +56,15 @@ export interface TicketStatus {
 }
 
 export async function fetchTicketStatus(entryId: string): Promise<TicketStatus | null> {
-  try {
-    const res = await fetch(`/api/ticket/${encodeURIComponent(entryId)}`, {
-      cache: "no-store",
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return (data.ticket as TicketStatus) ?? null;
-  } catch {
-    return null;
-  }
+  const res = await fetch(`/api/ticket/${encodeURIComponent(entryId)}`, {
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("Ticket lookup is temporarily unavailable.");
+
+  const { ticket } = await res.json();
+  if (!ticket || ticket.id !== entryId) throw new Error("Unexpected ticket response.");
+  return ticket as TicketStatus;
 }
 
 export async function logoutSession(scope: "staff" | "kiosk" | "all" = "staff") {
@@ -103,20 +107,8 @@ export async function toggleWalkinBarber(
   await staffAction("toggle-walkin-barber", { barberId, onWalkins, settingsId });
 }
 
-export async function completeCut(
-  entryId: string,
-  customerName: string,
-  serviceId: string,
-  source: string,
-  calledAt: string | null
-) {
-  await staffAction("complete", {
-    entryId,
-    customerName,
-    serviceId,
-    source,
-    calledAt,
-  });
+export async function completeCut(entryId: string) {
+  await staffAction("complete", { entryId });
 }
 
 export async function returnToQueue(entryId: string) {

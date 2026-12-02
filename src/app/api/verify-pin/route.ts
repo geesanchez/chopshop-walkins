@@ -1,19 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { createServiceClient } from "@/lib/supabase/server";
+import { clearPinAttempts, consumeAuthAttempt } from "@/lib/auth-rate-limit";
+import { demoVerifyPin, getDemoState } from "@/lib/demo-store";
 import {
+  createSessionToken,
   hashPin,
   isDemoMode,
   isModernPinHash,
-  verifyPin,
-  createSessionToken,
   type SessionScope,
 } from "@/lib/pin-hash";
-import { getCurrentPinVersion, hasValidSession } from "@/lib/staff-auth";
-import { demoVerifyPin, getDemoState } from "@/lib/demo-store";
+import {
+  hasValidSession,
+  matchesCurrentPin,
+  readPinSnapshot,
+  updatePinSnapshot,
+} from "@/lib/staff-auth";
+import { createServiceClient } from "@/lib/supabase/server";
 
 const MAX_ATTEMPTS = 10;
-const WINDOW_MINUTES = 15;
+const WINDOW_SECONDS = 15 * 60;
 
 const PinSchema = z.object({
   pin: z.string().regex(/^\d{4,6}$/, "PIN must be 4–6 digits"),
@@ -28,52 +33,52 @@ function getClientIp(request: NextRequest): string {
   );
 }
 
-async function checkRateLimit(
-  supabase: ReturnType<typeof createServiceClient>,
-  ip: string
-): Promise<boolean> {
-  const windowStart = new Date(
-    Date.now() - WINDOW_MINUTES * 60 * 1000
-  ).toISOString();
-
-  const { data } = await supabase
-    .from("pin_attempts")
-    .select("count, window_start")
-    .eq("ip", ip)
-    .single();
-
-  if (!data) return false;
-  if (new Date(data.window_start).toISOString() < windowStart) return false;
-  return data.count >= MAX_ATTEMPTS;
+function pinError(error: string, status: number) {
+  return NextResponse.json({ success: false, error }, { status });
 }
 
-async function recordAttempt(
-  supabase: ReturnType<typeof createServiceClient>,
-  ip: string
-): Promise<void> {
-  const windowStart = new Date(
-    Date.now() - WINDOW_MINUTES * 60 * 1000
-  ).toISOString();
+function pinUnavailable() {
+  return pinError("PIN verification temporarily unavailable. Please try again.", 503);
+}
 
-  const { data } = await supabase
-    .from("pin_attempts")
-    .select("count, window_start")
-    .eq("ip", ip)
-    .single();
+function withSession(scope: SessionScope, pinVersion: number) {
+  const token = createSessionToken(scope, pinVersion);
+  const cookieName = scope === "kiosk" ? "kiosk_session" : "staff_session";
+  const response = NextResponse.json({ success: true, scope });
+  response.cookies.set(cookieName, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict",
+    path: "/",
+    maxAge: 8 * 60 * 60,
+  });
+  return response;
+}
 
-  if (!data || new Date(data.window_start).toISOString() < windowStart) {
-    await supabase
-      .from("pin_attempts")
-      .upsert({ ip, count: 1, window_start: new Date().toISOString() });
-  } else {
-    await supabase
-      .from("pin_attempts")
-      .update({ count: data.count + 1 })
-      .eq("ip", ip);
+function verifyDemoRequest(pin: string, scope: SessionScope, ip: string) {
+  const state = getDemoState();
+  const attempt = state.pinAttempts.get(ip);
+  const now = Date.now();
+  const windowActive = attempt && now - attempt.windowStart < WINDOW_SECONDS * 1000;
+  if (windowActive && attempt.count >= MAX_ATTEMPTS) {
+    return pinError("Too many attempts. Try again in 15 minutes.", 429);
   }
+
+  const { valid, pinVersion } = demoVerifyPin(pin);
+  if (!valid) {
+    if (windowActive) {
+      attempt.count += 1;
+    } else {
+      state.pinAttempts.set(ip, { count: 1, windowStart: now });
+    }
+    return pinError("Invalid PIN", 401);
+  }
+
+  state.pinAttempts.delete(ip);
+  return withSession(scope, pinVersion);
 }
 
-// Check if existing session cookie for requested scope is valid
+// Check if existing session cookie for requested scope is valid.
 export async function GET(request: NextRequest) {
   const scopeParam = request.nextUrl.searchParams.get("scope");
   const scope: SessionScope = scopeParam === "kiosk" ? "kiosk" : "staff";
@@ -89,120 +94,44 @@ export async function POST(request: NextRequest) {
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json(
-      { success: false, error: "Invalid request" },
-      { status: 400 }
-    );
+    return pinError("Invalid request", 400);
   }
 
   const parsed = PinSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json(
-      { success: false, error: "Enter a valid 4–6 digit PIN" },
-      { status: 400 }
-    );
+    return pinError("Enter a valid 4–6 digit PIN", 400);
   }
 
   const { pin, scope } = parsed.data;
   const ip = getClientIp(request);
 
   if (isDemoMode()) {
-    const state = getDemoState();
-    const attempt = state.pinAttempts.get(ip);
-    const now = Date.now();
-    if (
-      attempt &&
-      now - attempt.windowStart < WINDOW_MINUTES * 60_000 &&
-      attempt.count >= MAX_ATTEMPTS
-    ) {
-      return NextResponse.json(
-        { success: false, error: "Too many attempts. Try again in 15 minutes." },
-        { status: 429 }
-      );
+    return verifyDemoRequest(pin, scope, ip);
+  }
+
+  try {
+    const supabase = createServiceClient();
+    const attempt = await consumeAuthAttempt(supabase, "pin", ip, MAX_ATTEMPTS, WINDOW_SECONDS);
+    if (attempt === "unavailable") return pinUnavailable();
+    if (attempt === "limited") {
+      return pinError("Too many attempts. Try again in 15 minutes.", 429);
     }
 
-    const { valid, pinVersion } = demoVerifyPin(pin);
-    if (!valid) {
-      if (!attempt || now - attempt.windowStart >= WINDOW_MINUTES * 60_000) {
-        state.pinAttempts.set(ip, { count: 1, windowStart: now });
-      } else {
-        attempt.count += 1;
-      }
-      return NextResponse.json(
-        { success: false, error: "Invalid PIN" },
-        { status: 401 }
-      );
+    const snapshot = await readPinSnapshot(supabase);
+    if (!snapshot) return pinUnavailable();
+    if (!matchesCurrentPin(pin, snapshot)) return pinError("Invalid PIN", 401);
+
+    // Upgrade a legacy or bootstrap hash only if the validated PIN state is still current.
+    if (snapshot.staff_pin_hash === null || !isModernPinHash(snapshot.staff_pin_hash)) {
+      const result = await updatePinSnapshot(supabase, snapshot, hashPin(pin), snapshot.pin_version);
+      if (result === "unavailable") return pinUnavailable();
+      if (result === "conflict") return pinError("PIN settings changed. Please try again.", 409);
     }
 
-    state.pinAttempts.delete(ip);
-    const token = createSessionToken(scope, pinVersion);
-    const cookieName = scope === "kiosk" ? "kiosk_session" : "staff_session";
-    const response = NextResponse.json({ success: true, scope });
-    response.cookies.set(cookieName, token, {
-      httpOnly: true,
-      secure: false,
-      sameSite: "strict",
-      path: "/",
-      maxAge: 8 * 60 * 60,
-    });
-    return response;
+    if (!(await clearPinAttempts(supabase, ip))) return pinUnavailable();
+    return withSession(scope, snapshot.pin_version);
+  } catch {
+    console.error("[verify-pin] PIN verification unavailable");
+    return pinUnavailable();
   }
-
-  const supabase = createServiceClient();
-
-  if (await checkRateLimit(supabase, ip)) {
-    return NextResponse.json(
-      { success: false, error: "Too many attempts. Try again in 15 minutes." },
-      { status: 429 }
-    );
-  }
-
-  const { data } = await supabase
-    .from("shop_settings")
-    .select("staff_pin_hash")
-    .limit(1)
-    .single();
-
-  let valid = false;
-
-  if (data?.staff_pin_hash) {
-    valid = verifyPin(pin, data.staff_pin_hash);
-    // Transparently upgrade legacy HMAC/SHA256 hash to scrypt on valid login
-    if (valid && !isModernPinHash(data.staff_pin_hash)) {
-      await supabase
-        .from("shop_settings")
-        .update({ staff_pin_hash: hashPin(pin) })
-        .not("id", "is", null);
-    }
-  } else if (process.env.STAFF_PIN && pin === process.env.STAFF_PIN) {
-    await supabase
-      .from("shop_settings")
-      .update({ staff_pin_hash: hashPin(pin) })
-      .not("id", "is", null);
-    valid = true;
-  }
-
-  if (!valid) {
-    await recordAttempt(supabase, ip);
-    return NextResponse.json(
-      { success: false, error: "Invalid PIN" },
-      { status: 401 }
-    );
-  }
-
-  await supabase.from("pin_attempts").delete().eq("ip", ip);
-
-  const pinVersion = await getCurrentPinVersion();
-  const token = createSessionToken(scope, pinVersion);
-  const cookieName = scope === "kiosk" ? "kiosk_session" : "staff_session";
-  const response = NextResponse.json({ success: true, scope });
-  response.cookies.set(cookieName, token, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    path: "/",
-    maxAge: 8 * 60 * 60,
-  });
-
-  return response;
 }

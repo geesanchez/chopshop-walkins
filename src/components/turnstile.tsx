@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { IS_DEMO_CLIENT } from "@/lib/demo-mode";
 
 declare global {
   interface Window {
@@ -27,7 +28,6 @@ interface TurnstileProps {
   onExpire?: () => void;
 }
 
-const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
 export function Turnstile({ onVerify, onExpire }: TurnstileProps) {
   const containerRef = useRef<HTMLDivElement>(null);
