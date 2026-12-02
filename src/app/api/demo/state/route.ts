@@ -7,7 +7,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
   const includeBarbers =
-    request.nextUrl.searchParams.get("includeBarbers") === "true";
+    request.nextUrl.searchParams.get("includeBarbers") !== "false";
   return NextResponse.json(getPublicDemoSnapshot(includeBarbers), {
     headers: { "Cache-Control": "no-store" },
   });

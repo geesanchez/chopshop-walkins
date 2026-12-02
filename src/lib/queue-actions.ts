@@ -46,6 +46,7 @@ export interface TicketStatus {
   status: QueueStatus;
   arrival_status: ArrivalStatus;
   service_name: string | null;
+  barber_name: string | null;
   created_at: string;
 }
 
@@ -86,8 +87,20 @@ async function staffAction(action: string, payload: Record<string, unknown>) {
   return data;
 }
 
-export async function callNext(entryId: string) {
-  await staffAction("call", { entryId });
+export async function callNext(entryId: string, barberId?: string | null) {
+  await staffAction("call", { entryId, barberId: barberId ?? null });
+}
+
+export async function assignBarber(entryId: string, barberId: string | null) {
+  await staffAction("assign-barber", { entryId, barberId });
+}
+
+export async function toggleWalkinBarber(
+  barberId: string,
+  onWalkins: boolean,
+  settingsId: string
+) {
+  await staffAction("toggle-walkin-barber", { barberId, onWalkins, settingsId });
 }
 
 export async function completeCut(

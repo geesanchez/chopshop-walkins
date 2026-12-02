@@ -26,7 +26,9 @@ export async function GET(
   const supabase = createServiceClient();
   const { data, error } = await supabase
     .from("queue_entries")
-    .select("id, customer_name, status, arrival_status, created_at, services(name)")
+    .select(
+      "id, customer_name, status, arrival_status, created_at, services(name), barbers(name)"
+    )
     .eq("id", id)
     .maybeSingle();
 
@@ -35,6 +37,7 @@ export async function GET(
   }
 
   const serviceObj = data.services as unknown as { name?: string } | null;
+  const barberObj = data.barbers as unknown as { name?: string } | null;
   return NextResponse.json({
     ticket: {
       id: data.id,
@@ -42,6 +45,7 @@ export async function GET(
       status: data.status,
       arrival_status: data.arrival_status,
       service_name: serviceObj?.name ?? null,
+      barber_name: barberObj?.name ?? null,
       created_at: data.created_at,
     },
   });

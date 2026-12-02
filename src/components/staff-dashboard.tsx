@@ -17,7 +17,16 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   callNext,
+  assignBarber,
+  toggleWalkinBarber,
   completeCut,
   returnToQueue,
   markNoShow,
@@ -40,11 +49,35 @@ interface StaffDashboardProps {
 }
 
 const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
+const CALLING_BARBER_KEY = "chopshop_calling_barber_v1";
+
+function readSavedCallingBarber(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(CALLING_BARBER_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCallingBarber(barberId: string | null) {
+  try {
+    if (barberId) {
+      localStorage.setItem(CALLING_BARBER_KEY, barberId);
+    } else {
+      localStorage.removeItem(CALLING_BARBER_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
 
 export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
   const {
     queue,
     barbers,
+    walkinBarbers,
+    getBarberName,
     shopSettings,
     loading,
     activeCount,
@@ -58,6 +91,14 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
     useState<QueueEntryWithService | null>(null);
   const [noShowEntry, setNoShowEntry] =
     useState<QueueEntryWithService | null>(null);
+  const [callingEntry, setCallingEntry] =
+    useState<QueueEntryWithService | null>(null);
+  const [assigningEntry, setAssigningEntry] =
+    useState<QueueEntryWithService | null>(null);
+  const [showAllPickerBarbers, setShowAllPickerBarbers] = useState(false);
+  const [callingAsBarberId, setCallingAsBarberId] = useState<string | null>(
+    readSavedCallingBarber
+  );
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showChangePin, setShowChangePin] = useState(false);
@@ -111,6 +152,40 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
   const waitingEntries = queue.filter((e) => e.status === "waiting");
   const inProgressEntries = queue.filter((e) => e.status === "in_progress");
   const maxBarbers = Math.min(Math.max(barbers.length, 14), 20);
+  const callingAsBarber =
+    callingAsBarberId ? barbers.find((b) => b.id === callingAsBarberId) ?? null : null;
+
+  function handleSelectCallingAs(barberId: string | null) {
+    setCallingAsBarberId(barberId);
+    saveCallingBarber(barberId);
+  }
+
+  function handleCallButtonClick(entry: QueueEntryWithService) {
+    // 1. Barber locked into their own device -> 1-tap instant call
+    if (callingAsBarber) {
+      handleAction(
+        () => callNext(entry.id, callingAsBarber.id),
+        `call-${entry.id}`
+      );
+      return;
+    }
+    // 2. Only 1 barber taking walk-ins today -> auto-assign in 1 tap
+    if (walkinBarbers.length === 1) {
+      handleAction(
+        () => callNext(entry.id, walkinBarbers[0].id),
+        `call-${entry.id}`
+      );
+      return;
+    }
+    // 3. Multiple walk-in barbers on shift -> quick 1-tap picker
+    if (walkinBarbers.length > 1) {
+      setShowAllPickerBarbers(false);
+      setCallingEntry(entry);
+      return;
+    }
+    // 4. No walk-in barbers tagged yet -> call immediately (unassigned)
+    handleAction(() => callNext(entry.id, null), `call-${entry.id}`);
+  }
 
   async function handleAction(
     action: () => Promise<void>,
@@ -257,64 +332,108 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
         </div>
       )}
 
-      {/* Active Barbers Control */}
+      {/* Active Barbers & Walk-in Roster Control */}
       <Card className="mb-4 bg-card border-border">
-        <CardContent className="flex items-center justify-between p-4 gap-3">
-          <div>
-            <p className="font-medium">Barbers on walk-ins</p>
-            <p className="text-sm text-muted-foreground">
-              Affects wait time estimates &amp; chair capacity
-            </p>
+        <CardContent className="p-4 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="font-medium">Barbers on walk-ins</p>
+              <p className="text-sm text-muted-foreground">
+                Tap barbers taking walk-ins today — shown on TV &amp; join page
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <Button
+                size="sm"
+                variant="outline"
+                aria-label="Decrease active barbers"
+                className="h-11 w-11 text-lg border-border"
+                disabled={
+                  shopSettings.active_barbers <= 1 ||
+                  actionLoading === "barbers"
+                }
+                onClick={() =>
+                  handleAction(
+                    () =>
+                      setActiveBarbers(
+                        shopSettings.id,
+                        shopSettings.active_barbers - 1
+                      ),
+                    "barbers"
+                  )
+                }
+              >
+                -
+              </Button>
+              <span className="text-2xl font-bold text-gold w-8 text-center">
+                {shopSettings.active_barbers}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                aria-label="Increase active barbers"
+                className="h-11 w-11 text-lg border-border"
+                disabled={
+                  shopSettings.active_barbers >= maxBarbers ||
+                  actionLoading === "barbers"
+                }
+                onClick={() =>
+                  handleAction(
+                    () =>
+                      setActiveBarbers(
+                        shopSettings.id,
+                        shopSettings.active_barbers + 1
+                      ),
+                    "barbers"
+                  )
+                }
+              >
+                +
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-3">
-            <Button
-              size="sm"
-              variant="outline"
-              aria-label="Decrease active barbers"
-              className="h-11 w-11 text-lg border-border"
-              disabled={
-                shopSettings.active_barbers <= 1 ||
-                actionLoading === "barbers"
-              }
-              onClick={() =>
-                handleAction(
-                  () =>
-                    setActiveBarbers(
-                      shopSettings.id,
-                      shopSettings.active_barbers - 1
-                    ),
-                  "barbers"
-                )
-              }
-            >
-              -
-            </Button>
-            <span className="text-2xl font-bold text-gold w-8 text-center">
-              {shopSettings.active_barbers}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              aria-label="Increase active barbers"
-              className="h-11 w-11 text-lg border-border"
-              disabled={
-                shopSettings.active_barbers >= maxBarbers ||
-                actionLoading === "barbers"
-              }
-              onClick={() =>
-                handleAction(
-                  () =>
-                    setActiveBarbers(
-                      shopSettings.id,
-                      shopSettings.active_barbers + 1
-                    ),
-                  "barbers"
-                )
-              }
-            >
-              +
-            </Button>
-          </div>
+
+          {barbers.length > 0 && (
+            <div className="pt-3 border-t border-border/60">
+              <div
+                role="group"
+                aria-label="Toggle barbers taking walk-ins today"
+                className="flex flex-wrap gap-2"
+              >
+                {barbers.map((barber) => {
+                  const isOn = Boolean(barber.on_walkins);
+                  const isBusy = actionLoading === `walkin-${barber.id}`;
+                  return (
+                    <button
+                      key={barber.id}
+                      type="button"
+                      aria-pressed={isOn}
+                      disabled={isBusy}
+                      onClick={() =>
+                        handleAction(
+                          () =>
+                            toggleWalkinBarber(
+                              barber.id,
+                              !isOn,
+                              shopSettings.id
+                            ),
+                          `walkin-${barber.id}`
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 min-h-11 px-3.5 rounded-full border text-sm font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                        isOn
+                          ? "bg-gold text-black border-gold font-semibold"
+                          : "bg-secondary/60 text-foreground border-border hover:border-gold/60"
+                      }`}
+                    >
+                      {isOn && <span aria-hidden="true">✓</span>}
+                      <span>{barber.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -380,6 +499,72 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
 
       <Separator className="mb-6" />
 
+      {/* Sticky per-device "Calling as" selector for 1-tap barber calls */}
+      {barbers.length > 0 && (
+        <section
+          aria-label="Calling as barber selector"
+          className="mb-6 rounded-xl border border-border bg-card p-4 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium text-foreground">
+              Calling as{" "}
+              <span className="text-gold font-semibold">
+                {callingAsBarber ? callingAsBarber.name : "Front Desk (Ask)"}
+              </span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {callingAsBarber
+                ? `Tapping Call assigns ${callingAsBarber.name} in 1 tap (saved on this device)`
+                : "Tap your name for 1-tap calls, or keep Front Desk to pick per call"}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-pressed={!callingAsBarber}
+              onClick={() => handleSelectCallingAs(null)}
+              className={`min-h-10 px-3.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer ${
+                !callingAsBarber
+                  ? "bg-gold text-black border-gold"
+                  : "bg-secondary/60 text-foreground border-border hover:border-gold/60"
+              }`}
+            >
+              Front Desk (Ask)
+            </button>
+            {(walkinBarbers.length > 0 ? walkinBarbers : barbers).map((barber) => {
+              const selected = callingAsBarber?.id === barber.id;
+              return (
+                <button
+                  key={barber.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => handleSelectCallingAs(barber.id)}
+                  className={`min-h-10 px-3.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer ${
+                    selected
+                      ? "bg-gold text-black border-gold"
+                      : "bg-secondary/60 text-foreground border-border hover:border-gold/60"
+                  }`}
+                >
+                  {barber.name}
+                </button>
+              );
+            })}
+            {callingAsBarber &&
+              walkinBarbers.length > 0 &&
+              !walkinBarbers.some((b) => b.id === callingAsBarber.id) && (
+                <button
+                  type="button"
+                  aria-pressed={true}
+                  onClick={() => handleSelectCallingAs(callingAsBarber.id)}
+                  className="min-h-10 px-3.5 rounded-full border text-xs font-semibold bg-gold text-black border-gold cursor-pointer"
+                >
+                  {callingAsBarber.name}
+                </button>
+              )}
+          </div>
+        </section>
+      )}
+
       {/* In Progress */}
       {inProgressEntries.length > 0 && (
         <section aria-label="In Chair" className="mb-6">
@@ -393,6 +578,7 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
                 ? Math.max(0, (nowMs - new Date(entry.called_at).getTime()) / 60000)
                 : 0;
               const isOverdue = elapsedMin > duration;
+              const barberName = getBarberName(entry.assigned_barber_id);
 
               return (
                 <Card
@@ -411,9 +597,25 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
                           <Badge variant="secondary" className="text-xs">
                             {entry.services?.name}
                           </Badge>
-                          <Badge className="bg-gold/20 text-gold border-gold/30 text-xs">
-                            In Progress
-                          </Badge>
+                          <button
+                            type="button"
+                            aria-label={
+                              barberName
+                                ? `Change barber for ${entry.customer_name} (currently ${barberName})`
+                                : `Assign barber for ${entry.customer_name}`
+                            }
+                            onClick={() => {
+                              setShowAllPickerBarbers(false);
+                              setAssigningEntry(entry);
+                            }}
+                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold border transition-colors cursor-pointer ${
+                              barberName
+                                ? "bg-gold/20 text-gold border-gold/40 hover:bg-gold/30"
+                                : "bg-secondary/60 text-muted-foreground border-border hover:border-gold/60 hover:text-foreground"
+                            }`}
+                          >
+                            {barberName ? `with ${barberName}` : "+ Assign barber"}
+                          </button>
                           <span className="text-xs text-muted-foreground">
                             {Math.floor(elapsedMin)} min
                           </span>
@@ -534,19 +736,18 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
                     <Button
                       size="sm"
                       className="h-10 btn-gold"
-                      aria-label={`Call ${entry.customer_name}`}
-                      onClick={() =>
-                        handleAction(
-                          () => callNext(entry.id),
-                          `call-${entry.id}`
-                        )
+                      aria-label={
+                        callingAsBarber
+                          ? `Call ${entry.customer_name} for ${callingAsBarber.name}`
+                          : `Call ${entry.customer_name}`
                       }
+                      onClick={() => handleCallButtonClick(entry)}
                       disabled={
                         actionLoading === `call-${entry.id}` ||
                         inProgressEntries.length >= shopSettings.active_barbers
                       }
                     >
-                      Call
+                      {callingAsBarber ? `Call · ${callingAsBarber.name}` : "Call"}
                     </Button>
                     <Button
                       size="sm"
@@ -600,6 +801,16 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
               <span className="font-semibold text-foreground">
                 {completingEntry?.services?.name}
               </span>
+              {completingEntry?.assigned_barber_id &&
+                getBarberName(completingEntry.assigned_barber_id) && (
+                  <>
+                    {" "}
+                    with{" "}
+                    <span className="font-semibold text-foreground">
+                      {getBarberName(completingEntry.assigned_barber_id)}
+                    </span>
+                  </>
+                )}
               , log the cut, and clear their phone number.
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -757,6 +968,143 @@ export function StaffDashboard({ onSignedOut }: StaffDashboardProps) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* Quick 1-Tap Barber Picker Dialog (Front Desk Call / Reassign Chair) */}
+      <Dialog
+        open={Boolean(callingEntry || assigningEntry)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCallingEntry(null);
+            setAssigningEntry(null);
+            setShowAllPickerBarbers(false);
+          }
+        }}
+      >
+        <DialogContent className="bg-card border-border sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-gold">
+              {callingEntry
+                ? `Who's taking ${callingEntry.customer_name}?`
+                : assigningEntry
+                  ? `Who's serving ${assigningEntry.customer_name}?`
+                  : "Select barber"}
+            </DialogTitle>
+            <DialogDescription>
+              {callingEntry
+                ? "The customer will see their barber's name on the TV board, join screen, and SMS."
+                : "Update which barber is shown for this chair on the TV board and customer screen."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {(() => {
+            const targetEntry = callingEntry ?? assigningEntry;
+            const isCalling = Boolean(callingEntry);
+            const pickerList =
+              showAllPickerBarbers || walkinBarbers.length === 0
+                ? barbers
+                : walkinBarbers;
+
+            return (
+              <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-2 gap-2.5">
+                  {pickerList.map((barber) => {
+                    const isCurrent =
+                      !isCalling &&
+                      targetEntry?.assigned_barber_id === barber.id;
+                    return (
+                      <Button
+                        key={barber.id}
+                        type="button"
+                        variant={isCurrent ? "default" : "outline"}
+                        className={`h-12 text-base font-semibold ${
+                          isCurrent
+                            ? "btn-gold"
+                            : "border-gold/50 hover:bg-gold/15 hover:border-gold text-foreground"
+                        }`}
+                        disabled={actionLoading !== null}
+                        onClick={async () => {
+                          if (!targetEntry) return;
+                          const ok = await handleAction(
+                            () =>
+                              isCalling
+                                ? callNext(targetEntry.id, barber.id)
+                                : assignBarber(targetEntry.id, barber.id),
+                            isCalling
+                              ? `call-${targetEntry.id}`
+                              : `assign-${targetEntry.id}`
+                          );
+                          if (ok) {
+                            setCallingEntry(null);
+                            setAssigningEntry(null);
+                            setShowAllPickerBarbers(false);
+                          }
+                        }}
+                      >
+                        {barber.name}
+                      </Button>
+                    );
+                  })}
+                </div>
+
+                {walkinBarbers.length > 0 &&
+                  walkinBarbers.length < barbers.length && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="w-full h-10 text-xs text-muted-foreground hover:text-foreground"
+                      onClick={() => setShowAllPickerBarbers((prev) => !prev)}
+                    >
+                      {showAllPickerBarbers
+                        ? "Show only today's walk-in barbers"
+                        : `Show all ${barbers.length} barbers`}
+                    </Button>
+                  )}
+
+                <div className="flex gap-2 pt-2 border-t border-border/60">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="flex-1 h-11 border-border"
+                    disabled={actionLoading !== null}
+                    onClick={async () => {
+                      if (!targetEntry) return;
+                      const ok = await handleAction(
+                        () =>
+                          isCalling
+                            ? callNext(targetEntry.id, null)
+                            : assignBarber(targetEntry.id, null),
+                        isCalling
+                          ? `call-${targetEntry.id}`
+                          : `assign-${targetEntry.id}`
+                      );
+                      if (ok) {
+                        setCallingEntry(null);
+                        setAssigningEntry(null);
+                        setShowAllPickerBarbers(false);
+                      }
+                    }}
+                  >
+                    {isCalling ? "Call Without Barber" : "Clear Barber"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-11 px-4"
+                    onClick={() => {
+                      setCallingEntry(null);
+                      setAssigningEntry(null);
+                      setShowAllPickerBarbers(false);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
 
       {/* Close Shop Confirmation Dialog */}
       <AlertDialog

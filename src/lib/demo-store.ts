@@ -17,6 +17,7 @@ interface DemoState {
     id: string;
     customer_name: string;
     service_id: string;
+    barber_id: string | null;
     source: string;
     started_at: string | null;
     completed_at: string;
@@ -78,12 +79,17 @@ function createInitialDemoState(): DemoState {
     "Zeke",
   ];
 
+  const defaultWalkinBarbers = new Set(["Beto", "Danny"]);
+
   const barbers: Barber[] = barberNames.map((name, idx) => ({
     id: `44444444-4444-4444-8444-${String(idx + 1).padStart(12, "0")}`,
     name,
     is_active: true,
+    on_walkins: defaultWalkinBarbers.has(name),
     created_at: new Date(now - 86_400_000).toISOString(),
   }));
+
+  const betoId = barbers.find((b) => b.name === "Beto")?.id ?? null;
 
   const entries: QueueEntryWithService[] = [
     {
@@ -95,7 +101,7 @@ function createInitialDemoState(): DemoState {
       position: 1,
       source: "kiosk",
       phone: null,
-      assigned_barber_id: null,
+      assigned_barber_id: betoId,
       created_at: new Date(now - 30 * 60_000).toISOString(),
       called_at: new Date(now - 18 * 60_000).toISOString(),
       completed_at: null,
@@ -272,12 +278,16 @@ export function demoGetTicket(id: string) {
   const state = getDemoState();
   const entry = state.entries.find((e) => e.id === id);
   if (!entry) return null;
+  const barber = entry.assigned_barber_id
+    ? state.barbers.find((b) => b.id === entry.assigned_barber_id)
+    : null;
   return {
     id: entry.id,
     customer_name: entry.customer_name,
     status: entry.status,
     arrival_status: entry.arrival_status,
     service_name: entry.services?.name ?? null,
+    barber_name: barber?.name ?? null,
     created_at: entry.created_at,
   };
 }

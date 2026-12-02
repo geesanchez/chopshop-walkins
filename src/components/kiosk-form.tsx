@@ -18,7 +18,10 @@ const IDLE_FORM_RESET_MS = 60_000;
 
 export function KioskForm() {
   const {
+    queue,
     services,
+    walkinBarbers,
+    getBarberName,
     shopSettings,
     activeCount,
     isFull,
@@ -77,6 +80,10 @@ export function KioskForm() {
   const place = result ? placeInLine(result.id) : 0;
   const waitMinutes = result ? estimateWait(result.id) : 0;
   const serving = result ? isBeingServed(result.id) : false;
+  const liveEntry = result ? queue.find((e) => e.id === result.id) : null;
+  const servingBarberName = getBarberName(
+    liveEntry?.assigned_barber_id ?? result?.assigned_barber_id
+  );
   const countdown = useCountdown(waitMinutes);
 
   if (loading && !shopSettings) {
@@ -188,10 +195,24 @@ export function KioskForm() {
                 <p className="text-muted-foreground">{selectedService?.name}</p>
               </div>
               <Card className="bg-gold/10 border-gold/40 w-full max-w-xs">
-                <CardContent className="p-6 text-center">
-                  <p className="text-lg text-gold font-semibold">
-                    Head to the front — your barber is ready
-                  </p>
+                <CardContent className="p-6 text-center space-y-2">
+                  {servingBarberName ? (
+                    <>
+                      <p className="text-xs uppercase tracking-wider text-muted-foreground font-semibold">
+                        Your barber
+                      </p>
+                      <p className="text-3xl font-bold text-gold">
+                        {servingBarberName}
+                      </p>
+                      <p className="text-sm text-foreground font-medium">
+                        Head to {servingBarberName}&apos;s chair — they&apos;re ready for you
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-lg text-gold font-semibold">
+                      Head to the front — your barber is ready
+                    </p>
+                  )}
                 </CardContent>
               </Card>
             </>
@@ -289,6 +310,16 @@ export function KioskForm() {
       <p className="text-sm text-muted-foreground">
         {activeCount} / {shopSettings.queue_cap} in queue
       </p>
+      {walkinBarbers.length > 0 && (
+        <div className="w-full max-w-md rounded-lg border border-gold/30 bg-card/80 px-4 py-2 text-center">
+          <p className="text-sm text-muted-foreground">
+            Taking walk-ins today:{" "}
+            <span className="font-semibold text-foreground">
+              {walkinBarbers.map((b) => b.name).join(" · ")}
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* Step 1: Name */}
       {step === "name" && (

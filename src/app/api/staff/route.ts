@@ -6,7 +6,22 @@ import { createServiceClient } from "@/lib/supabase/server";
 import { isDemoMode } from "@/lib/pin-hash";
 import { getDemoState } from "@/lib/demo-store";
 
-const CallSchema = z.object({ action: z.literal("call"), entryId: z.string().uuid() });
+const CallSchema = z.object({
+  action: z.literal("call"),
+  entryId: z.string().uuid(),
+  barberId: z.string().uuid().nullable().optional(),
+});
+const AssignBarberSchema = z.object({
+  action: z.literal("assign-barber"),
+  entryId: z.string().uuid(),
+  barberId: z.string().uuid().nullable(),
+});
+const ToggleWalkinBarberSchema = z.object({
+  action: z.literal("toggle-walkin-barber"),
+  barberId: z.string().uuid(),
+  onWalkins: z.boolean(),
+  settingsId: z.string().uuid(),
+});
 const CompleteSchema = z.object({
   action: z.literal("complete"),
   entryId: z.string().uuid(),
@@ -38,6 +53,8 @@ const AutoCleanupSchema = z.object({ action: z.literal("auto-cleanup") });
 
 const StaffActionSchema = z.discriminatedUnion("action", [
   CallSchema,
+  AssignBarberSchema,
+  ToggleWalkinBarberSchema,
   CompleteSchema,
   EntryActionSchema.extend({ action: z.literal("skip") }),
   EntryActionSchema.extend({ action: z.literal("remove") }),
@@ -74,9 +91,49 @@ function handleDemoStaffAction(data: z.infer<typeof StaffActionSchema>) {
           { status: 409 }
         );
       }
+      const validBarber = data.barberId
+        ? state.barbers.find((b) => b.id === data.barberId)
+        : null;
       entry.status = "in_progress";
       entry.called_at = now;
-      return NextResponse.json({ success: true });
+      entry.assigned_barber_id = validBarber?.id ?? null;
+      return NextResponse.json({
+        success: true,
+        barberName: validBarber?.name ?? null,
+      });
+    }
+    case "assign-barber": {
+      const entry = state.entries.find(
+        (e) => e.id === data.entryId && e.status === "in_progress"
+      );
+      if (!entry) {
+        return NextResponse.json(
+          { error: "Entry is not currently in chair." },
+          { status: 409 }
+        );
+      }
+      const validBarber = data.barberId
+        ? state.barbers.find((b) => b.id === data.barberId)
+        : null;
+      entry.assigned_barber_id = validBarber?.id ?? null;
+      return NextResponse.json({
+        success: true,
+        barberName: validBarber?.name ?? null,
+      });
+    }
+    case "toggle-walkin-barber": {
+      const barber = state.barbers.find((b) => b.id === data.barberId);
+      if (!barber) {
+        return NextResponse.json({ error: "Barber not found." }, { status: 404 });
+      }
+      barber.on_walkins = data.onWalkins;
+      const walkinCount = state.barbers.filter((b) => b.on_walkins).length;
+      state.settings.active_barbers = Math.max(1, walkinCount);
+      state.settings.updated_at = now;
+      return NextResponse.json({
+        success: true,
+        activeBarbers: state.settings.active_barbers,
+      });
     }
     case "complete": {
       const entry = state.entries.find(
@@ -95,6 +152,7 @@ function handleDemoStaffAction(data: z.infer<typeof StaffActionSchema>) {
         id: entry.id,
         customer_name: entry.customer_name,
         service_id: entry.service_id,
+        barber_id: entry.assigned_barber_id,
         source: entry.source,
         started_at: entry.called_at,
         completed_at: now,
@@ -113,6 +171,7 @@ function handleDemoStaffAction(data: z.infer<typeof StaffActionSchema>) {
       }
       entry.status = "waiting";
       entry.called_at = null;
+      entry.assigned_barber_id = null;
       return NextResponse.json({ success: true });
     }
     case "no-show": {
@@ -246,11 +305,28 @@ export async function POST(request: NextRequest) {
 
   switch (data.action) {
     case "call": {
+      let resolvedBarberId: string | null = null;
+      let resolvedBarberName: string | null = null;
+
+      if (data.barberId) {
+        const { data: barberRow } = await supabase
+          .from("barbers")
+          .select("id, name")
+          .eq("id", data.barberId)
+          .eq("is_active", true)
+          .maybeSingle();
+        if (barberRow) {
+          resolvedBarberId = barberRow.id;
+          resolvedBarberName = barberRow.name;
+        }
+      }
+
       const { data: updatedEntry, error: updateErr } = await supabase
         .from("queue_entries")
         .update({
           status: "in_progress",
           called_at: new Date().toISOString(),
+          assigned_barber_id: resolvedBarberId,
         })
         .eq("id", data.entryId)
         .eq("status", "waiting")
@@ -271,11 +347,14 @@ export async function POST(request: NextRequest) {
           process.env.TWILIO_ACCOUNT_SID,
           process.env.TWILIO_AUTH_TOKEN
         );
+        const smsBody = resolvedBarberName
+          ? `Hey ${updatedEntry.customer_name}! ${resolvedBarberName} is ready for you at The Chop Shop. Head to ${resolvedBarberName}'s chair!`
+          : `Hey ${updatedEntry.customer_name}! You're up next at The Chop Shop. Head to the chair!`;
         twilioClient.messages
           .create({
             to: updatedEntry.phone,
             from: process.env.TWILIO_PHONE_NUMBER,
-            body: `Hey ${updatedEntry.customer_name}! You're up next at The Chop Shop. Head to the chair!`,
+            body: smsBody,
           })
           .catch((smsErr: unknown) => {
             const msg = smsErr instanceof Error ? smsErr.message : "Unknown error";
@@ -283,7 +362,82 @@ export async function POST(request: NextRequest) {
           });
       }
 
-      return NextResponse.json({ success: true });
+      return NextResponse.json({
+        success: true,
+        barberName: resolvedBarberName,
+      });
+    }
+
+    case "assign-barber": {
+      let resolvedBarberId: string | null = null;
+      let resolvedBarberName: string | null = null;
+
+      if (data.barberId) {
+        const { data: barberRow } = await supabase
+          .from("barbers")
+          .select("id, name")
+          .eq("id", data.barberId)
+          .eq("is_active", true)
+          .maybeSingle();
+        if (!barberRow) {
+          return NextResponse.json(
+            { error: "Selected barber was not found." },
+            { status: 404 }
+          );
+        }
+        resolvedBarberId = barberRow.id;
+        resolvedBarberName = barberRow.name;
+      }
+
+      const { data: updated, error: assignErr } = await supabase
+        .from("queue_entries")
+        .update({ assigned_barber_id: resolvedBarberId })
+        .eq("id", data.entryId)
+        .eq("status", "in_progress")
+        .select("id")
+        .maybeSingle();
+
+      if (assignErr) return dbErr("assign-barber", assignErr);
+      if (!updated) {
+        return NextResponse.json(
+          { error: "Entry is no longer in chair." },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        barberName: resolvedBarberName,
+      });
+    }
+
+    case "toggle-walkin-barber": {
+      const { error: toggleErr } = await supabase
+        .from("barbers")
+        .update({ on_walkins: data.onWalkins })
+        .eq("id", data.barberId);
+
+      if (toggleErr) return dbErr("toggle-walkin-barber", toggleErr);
+
+      const { count } = await supabase
+        .from("barbers")
+        .select("id", { count: "exact", head: true })
+        .eq("is_active", true)
+        .eq("on_walkins", true);
+
+      const nextActiveBarbers = Math.max(1, count ?? 1);
+      const { error: settingsErr } = await supabase
+        .from("shop_settings")
+        .update({
+          active_barbers: nextActiveBarbers,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", data.settingsId);
+
+      if (settingsErr) return dbErr("toggle-walkin-barber/settings", settingsErr);
+      return NextResponse.json({
+        success: true,
+        activeBarbers: nextActiveBarbers,
+      });
     }
 
     case "complete": {
@@ -297,7 +451,7 @@ export async function POST(request: NextRequest) {
         })
         .eq("id", data.entryId)
         .eq("status", "in_progress")
-        .select("customer_name, service_id, source, called_at")
+        .select("customer_name, service_id, assigned_barber_id, source, called_at")
         .maybeSingle();
 
       if (updateErr) return dbErr("complete", updateErr);
@@ -308,13 +462,20 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const { error: historyErr } = await supabase.from("cut_history").insert({
+      const historyPayload: Record<string, unknown> = {
         customer_name: completedEntry.customer_name,
         service_id: completedEntry.service_id,
         source: completedEntry.source,
         started_at: completedEntry.called_at,
         completed_at: now,
-      });
+      };
+      if (completedEntry.assigned_barber_id) {
+        historyPayload.barber_id = completedEntry.assigned_barber_id;
+      }
+
+      const { error: historyErr } = await supabase
+        .from("cut_history")
+        .insert(historyPayload);
 
       if (historyErr) return dbErr("complete/history", historyErr);
 
@@ -324,7 +485,11 @@ export async function POST(request: NextRequest) {
     case "return-to-queue": {
       const { data: returned, error: e } = await supabase
         .from("queue_entries")
-        .update({ status: "waiting", called_at: null })
+        .update({
+          status: "waiting",
+          called_at: null,
+          assigned_barber_id: null,
+        })
         .eq("id", data.entryId)
         .eq("status", "in_progress")
         .select("id")

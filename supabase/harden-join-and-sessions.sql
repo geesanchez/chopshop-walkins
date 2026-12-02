@@ -89,3 +89,15 @@ update public.queue_entries
 set phone = null
 where status in ('completed', 'skipped', 'removed')
   and phone is not null;
+
+-- 5. Track which barbers are taking walk-ins today and push updates via Realtime
+alter table public.barbers
+  add column if not exists on_walkins boolean not null default false;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.barbers;
+exception
+  when duplicate_object then null;
+end;
+$$;

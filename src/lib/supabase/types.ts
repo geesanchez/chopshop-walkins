@@ -14,6 +14,7 @@ export interface Barber {
   id: string;
   name: string;
   is_active: boolean;
+  on_walkins?: boolean;
   created_at: string;
 }
 

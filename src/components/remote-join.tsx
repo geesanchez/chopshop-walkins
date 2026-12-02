@@ -54,6 +54,8 @@ export function RemoteJoin() {
   const {
     queue,
     services,
+    walkinBarbers,
+    getBarberName,
     shopSettings,
     activeCount,
     isFull,
@@ -80,6 +82,7 @@ export function RemoteJoin() {
   const [error, setError] = useState("");
   const [result, setResult] = useState<QueueEntry | null>(null);
   const [terminalTicket, setTerminalTicket] = useState<TicketStatus | null>(null);
+  const [restoredBarberName, setRestoredBarberName] = useState<string | null>(null);
   const [checkingTicket, setCheckingTicket] = useState(false);
   const [justJoined, setJustJoined] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
@@ -134,6 +137,7 @@ export function RemoteJoin() {
         completed_at: null,
       };
       setResult(restoredEntry);
+      setRestoredBarberName(ticket.barber_name ?? null);
       setStep("confirmation");
       if (ticket.status !== "waiting" && ticket.status !== "in_progress") {
         setTerminalTicket(ticket);
@@ -160,6 +164,10 @@ export function RemoteJoin() {
   const stillWaiting = place > 0;
   const liveEntry = result ? queue.find((e) => e.id === result.id) : null;
   const isOnMyWay = liveEntry?.arrival_status === "on_my_way";
+  const servingBarberName =
+    getBarberName(liveEntry?.assigned_barber_id ?? result?.assigned_barber_id) ??
+    terminalTicket?.barber_name ??
+    restoredBarberName;
   const countdown = useCountdown(waitMinutes);
 
   // When an active confirmed ticket disappears from live queue, look up exact status (completed vs removed)
@@ -206,6 +214,7 @@ export function RemoteJoin() {
     setSelectedService(null);
     setResult(null);
     setTerminalTicket(null);
+    setRestoredBarberName(null);
     setJustJoined(false);
     setError("");
     setTurnstileToken("");
@@ -410,6 +419,16 @@ export function RemoteJoin() {
                           : countdown.display}
                     </p>
                   </div>
+                  {walkinBarbers.length > 0 && (
+                    <div className="pt-2 border-t border-border/60">
+                      <p className="text-xs text-muted-foreground">
+                        Walk-in barbers today
+                      </p>
+                      <p className="text-sm font-medium text-foreground mt-0.5">
+                        {walkinBarbers.map((b) => b.name).join(" · ")}
+                      </p>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
 
@@ -456,10 +475,24 @@ export function RemoteJoin() {
               <h1 className="text-3xl font-bold text-gold">You&apos;re up next!</h1>
               <p className="text-lg">{result.customer_name}</p>
               <Card className="bg-gold/10 border-gold/40 w-full max-w-xs">
-                <CardContent className="p-5 text-center">
-                  <p className="text-lg text-gold font-semibold">
-                    Head to the chair — your barber is ready!
-                  </p>
+                <CardContent className="p-5 text-center space-y-2">
+                  {servingBarberName ? (
+                    <>
+                      <p className="text-xs uppercase tracking-wider text-muted-foreground font-semibold">
+                        Your barber
+                      </p>
+                      <p className="text-3xl font-bold text-gold">
+                        {servingBarberName}
+                      </p>
+                      <p className="text-sm text-foreground font-medium">
+                        Head to {servingBarberName}&apos;s chair — they&apos;re ready for you!
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-lg text-gold font-semibold">
+                      Head to the chair — your barber is ready!
+                    </p>
+                  )}
                 </CardContent>
               </Card>
               <div className="w-full max-w-xs space-y-3 mt-1">
@@ -485,7 +518,9 @@ export function RemoteJoin() {
                 Thanks for visiting!
               </h1>
               <p className="text-muted-foreground max-w-xs">
-                Your cut at The Chop Shop is complete. See you next time,{" "}
+                Your cut
+                {servingBarberName ? ` with ${servingBarberName}` : ""} at The
+                Chop Shop is complete. See you next time,{" "}
                 {result.customer_name}!
               </p>
               <div className="w-full max-w-xs space-y-3 mt-2">
@@ -633,6 +668,16 @@ export function RemoteJoin() {
       <p className="text-xs text-muted-foreground">
         {activeCount} / {shopSettings.queue_cap} in queue · SMS verification required
       </p>
+      {walkinBarbers.length > 0 && (
+        <div className="w-full max-w-sm rounded-lg border border-gold/30 bg-card/80 px-3.5 py-2 text-center">
+          <p className="text-xs text-muted-foreground">
+            Taking walk-ins today:{" "}
+            <span className="font-semibold text-foreground">
+              {walkinBarbers.map((b) => b.name).join(" · ")}
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* Step 1: Name */}
       {step === "name" && (

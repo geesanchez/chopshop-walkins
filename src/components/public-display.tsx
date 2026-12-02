@@ -70,6 +70,8 @@ export function PublicDisplay() {
   const [simulateOffline, setSimulateOffline] = useState(false);
   const {
     queue,
+    walkinBarbers,
+    getBarberName,
     shopSettings,
     loading,
     error,
@@ -235,6 +237,28 @@ export function PublicDisplay() {
         </div>
       </header>
 
+      {/* Taking Walk-ins Today Banner */}
+      {walkinBarbers.length > 0 && (
+        <section
+          aria-label="Barbers taking walk-ins today"
+          className="mb-5 rounded-xl border border-gold/30 bg-card/80 px-5 py-3 flex flex-wrap items-center gap-3"
+        >
+          <span className="text-sm md:text-base font-semibold uppercase tracking-wider text-gold">
+            Taking Walk-ins Today:
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {walkinBarbers.map((barber) => (
+              <span
+                key={barber.id}
+                className="inline-flex items-center rounded-full border border-gold/50 bg-gold/10 px-3.5 py-0.5 text-base md:text-lg font-semibold text-foreground"
+              >
+                {barber.name}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Main content */}
       <div className="flex-1 flex flex-col gap-6" aria-live="polite">
         {/* Now Serving */}
@@ -244,26 +268,36 @@ export function PublicDisplay() {
               Now Serving
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {inProgressEntries.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-xl border-2 border-gold bg-gold/10 p-5 flex items-center gap-5"
-                >
-                  <div className="h-14 w-14 rounded-full bg-gold flex items-center justify-center shrink-0">
-                    <span className="text-2xl font-bold text-black">
-                      {entry.customer_name.charAt(0).toUpperCase()}
-                    </span>
+              {inProgressEntries.map((entry) => {
+                const barberName = getBarberName(entry.assigned_barber_id);
+                return (
+                  <div
+                    key={entry.id}
+                    className="rounded-xl border-2 border-gold bg-gold/10 p-5 flex items-center gap-5"
+                  >
+                    <div className="h-14 w-14 rounded-full bg-gold flex items-center justify-center shrink-0">
+                      <span className="text-2xl font-bold text-black">
+                        {entry.customer_name.charAt(0).toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-3xl font-bold truncate">
+                        {entry.customer_name}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 mt-1">
+                        <p className="text-lg text-gold">
+                          {entry.services?.name}
+                        </p>
+                        {barberName && (
+                          <span className="inline-flex items-center rounded-full bg-gold px-3 py-0.5 text-sm md:text-base font-bold text-black">
+                            with {barberName}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-3xl font-bold truncate">
-                      {entry.customer_name}
-                    </p>
-                    <p className="text-lg text-gold mt-1">
-                      {entry.services?.name}
-                    </p>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}

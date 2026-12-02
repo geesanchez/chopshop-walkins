@@ -79,3 +79,36 @@ test("Google Maps URL searches for The Chop Shop Barbershop and dark contrast to
   assert.match(css, /--destructive:\s*#f87171/i);
   assert.match(css, /--border:\s*#5c5c5c/i);
 });
+
+test("Walk-in barber shift toggles and serving barber assignment are wired across SQL, API, and UI", () => {
+  const sql = fs.readFileSync(
+    path.join(root, "supabase/harden-join-and-sessions.sql"),
+    "utf8"
+  );
+  const staffApi = fs.readFileSync(
+    path.join(root, "src/app/api/staff/route.ts"),
+    "utf8"
+  );
+  const display = fs.readFileSync(
+    path.join(root, "src/components/public-display.tsx"),
+    "utf8"
+  );
+  const remoteJoin = fs.readFileSync(
+    path.join(root, "src/components/remote-join.tsx"),
+    "utf8"
+  );
+  const staffUi = fs.readFileSync(
+    path.join(root, "src/components/staff-dashboard.tsx"),
+    "utf8"
+  );
+  assert.match(sql, /add column if not exists on_walkins/i);
+  assert.match(staffApi, /toggle-walkin-barber/);
+  assert.match(staffApi, /assign-barber/);
+  assert.match(staffApi, /assigned_barber_id/);
+  assert.match(display, /Taking Walk-ins Today/);
+  assert.match(display, /with \{barberName\}/);
+  assert.match(remoteJoin, /Taking walk-ins today/);
+  assert.match(remoteJoin, /servingBarberName/);
+  assert.match(staffUi, /Calling as/);
+  assert.match(staffUi, /toggleWalkinBarber/);
+});

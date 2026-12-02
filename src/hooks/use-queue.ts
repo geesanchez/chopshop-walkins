@@ -20,7 +20,7 @@ const IS_DEMO_CLIENT = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 const STALE_THRESHOLD_MS = 25_000;
 
 export function useQueue(options: UseQueueOptions = {}) {
-  const { includeBarbers = false, simulateOffline = false } = options;
+  const { includeBarbers = true, simulateOffline = false } = options;
 
   const [queue, setQueue] = useState<QueueEntryWithService[]>([]);
   const [services, setServices] = useState<Service[]>([]);
@@ -112,11 +112,28 @@ export function useQueue(options: UseQueueOptions = {}) {
     if (IS_DEMO_CLIENT || !includeBarbers) return;
     const { data, error: bErr } = await supabase
       .from("barbers")
-      .select("id, name")
+      .select("id, name, on_walkins")
       .eq("is_active", true)
       .order("name");
 
-    if (bErr) console.error("fetchBarbers error:", bErr);
+    if (bErr) {
+      // Graceful fallback if on_walkins column migration has not been applied yet
+      const { data: fallbackData, error: fallbackErr } = await supabase
+        .from("barbers")
+        .select("id, name")
+        .eq("is_active", true)
+        .order("name");
+      if (fallbackErr) {
+        console.error("fetchBarbers error:", fallbackErr);
+        return;
+      }
+      if (fallbackData) {
+        setBarbers(
+          (fallbackData as Barber[]).map((b) => ({ ...b, on_walkins: false }))
+        );
+      }
+      return;
+    }
     if (data) setBarbers(data as Barber[]);
   }, [includeBarbers]);
 
@@ -210,6 +227,13 @@ export function useQueue(options: UseQueueOptions = {}) {
           fetchShopSettings().catch(() => {});
         }
       )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "barbers" },
+        () => {
+          fetchBarbers().catch(() => {});
+        }
+      )
       .subscribe((status) => {
         if (!active || simulateOfflineRef.current) return;
         if (status === "SUBSCRIBED") {
@@ -223,6 +247,7 @@ export function useQueue(options: UseQueueOptions = {}) {
     const pollInterval = setInterval(() => {
       fetchQueue().catch(() => {});
       fetchShopSettings().catch(() => {});
+      fetchBarbers().catch(() => {});
     }, 10_000);
 
     return () => {
@@ -287,10 +312,22 @@ export function useQueue(options: UseQueueOptions = {}) {
     return Math.ceil(totalMinutes / activeBarbers);
   };
 
+  const walkinBarbers = barbers.filter((b) => b.on_walkins);
+
+  const getBarberName = useCallback(
+    (barberId: string | null | undefined): string | null => {
+      if (!barberId) return null;
+      return barbers.find((b) => b.id === barberId)?.name ?? null;
+    },
+    [barbers]
+  );
+
   return {
     queue,
     services,
     barbers,
+    walkinBarbers,
+    getBarberName,
     shopSettings,
     loading,
     error,
