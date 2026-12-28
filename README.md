@@ -6,15 +6,6 @@ The walk-in line for The Chop Shop, a barbershop in Watsonville, CA. Customers j
 
 <img src="docs/images/join.png" width="340" alt="The screen for joining the queue: 0 of 8 spots taken, SMS verification required, and a box for the customer's first name.">
 
-<!--
-Better demo, when you have ten minutes:
-1. Start demo mode (see Setup). It uses made-up customers.
-2. Open /staff and /display side by side.
-3. Record about 15 seconds: call the next customer, watch the TV update, mark the cut done.
-4. Save it as docs/images/demo.gif and swap it in above.
-Don't record the live site. It shows real customers' names.
--->
-
 ## What it does
 
 | Screen | Who uses it | What they do there |
