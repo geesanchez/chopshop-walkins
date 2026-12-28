@@ -13,10 +13,8 @@ Maintained by PXL Vision Studio.
 4. [Rate Limiting](#rate-limiting)
 5. [Database and RLS Security](#database-and-rls-security)
 6. [Input Validation](#input-validation)
-7. [Common Vibe Coding Security Mistakes](#common-vibe-coding-security-mistakes)
-8. [Dependency Security](#dependency-security)
-9. [Deployment and Vercel Security](#deployment-and-vercel-security)
-10. [Security Audit Command for Claude Code](#security-audit-command-for-claude-code)
+7. [Dependency Security](#dependency-security)
+8. [Deployment and Vercel Security](#deployment-and-vercel-security)
 
 ---
 
@@ -270,28 +268,6 @@ This prevents leaking database error details, table names, or query structures t
 
 ---
 
-## Common Vibe Coding Security Mistakes
-
-These are mistakes frequently introduced when building quickly with AI-assisted tools. Each row notes whether this project is currently safe.
-
-| Mistake | Description | Status in This Project |
-|---------|-------------|----------------------|
-| Exposing service role key | Using `NEXT_PUBLIC_` prefix on the Supabase service role key, or importing `server.ts` in a client component | SAFE -- key is in `process.env.SUPABASE_SERVICE_ROLE_KEY`, `createServiceClient()` only used in API routes |
-| No input validation | Trusting `request.json()` output directly without schema validation | SAFE -- all endpoints use Zod schemas with `safeParse` |
-| Auth in middleware only | Relying solely on `middleware.ts` for auth, which can be bypassed (CVE-2025-29927) | SAFE -- no middleware; auth is inline via `verifyStaffRequest()` |
-| Leaking error details | Returning raw database errors or stack traces to the client | SAFE -- `dbErr()` returns generic messages, logs details server-side |
-| Missing RLS | Forgetting to enable RLS, giving the anon key full read/write access | SAFE -- RLS enabled on all five tables, anon key is SELECT-only |
-| Timing attacks on auth | Using `===` to compare hashes or tokens, leaking timing information | SAFE -- all comparisons use `crypto.timingSafeEqual` |
-| Hardcoded secrets | Storing API keys or PINs directly in source code | SAFE -- all secrets in environment variables, PIN hashed to DB |
-| Missing rate limiting | No throttle on authentication endpoints, enabling brute force | SAFE -- PIN (10/15min) and SMS (3/15min) rate limits enforced |
-| CSRF on state-changing endpoints | Using GET for mutations, or not validating origin on POST | SAFE -- all mutations are POST, cookies are `sameSite: "strict"` |
-| Unsanitized user input in HTML | Rendering user-provided strings without escaping | SAFE -- React escapes by default; names are additionally tag-stripped |
-| No CSP headers | Missing Content-Security-Policy, enabling XSS payloads | SAFE -- CSP configured in `next.config.ts` with restricted directives |
-| Using `eval()` or `dangerouslySetInnerHTML` | Executing or rendering untrusted strings | SAFE -- neither is used in the codebase |
-| Cron endpoint without auth | Public cron endpoints that anyone can trigger | SAFE -- `/api/cleanup` validates `CRON_SECRET` bearer token |
-
----
-
 ## Dependency Security
 
 ### Auditing Dependencies
@@ -380,33 +356,6 @@ Security headers are configured in `next.config.ts` via the `headers()` function
 - Vercel enforces HTTPS by default on all deployments
 - The `secure` flag on the session cookie ensures it is only sent over HTTPS in production
 - The CSP includes `upgrade-insecure-requests` to force HTTPS for all subresources
-
----
-
-## Security Audit Command for Claude Code
-
-Use the following prompt with Claude Code to run a security audit of the codebase:
-
-```
-Review this codebase for security vulnerabilities. Check the following:
-
-1. Grep for any use of SUPABASE_SERVICE_ROLE_KEY outside of src/lib/supabase/server.ts and src/app/api/ directories
-2. Grep for any use of NEXT_PUBLIC_ prefix on secret environment variables (SERVICE_ROLE_KEY, TWILIO_AUTH_TOKEN, SESSION_SECRET, STAFF_PIN, CRON_SECRET)
-3. Verify that every POST handler in src/app/api/staff/ calls verifyStaffRequest() before accessing data
-4. Check that all Zod schemas use safeParse (not parse) to avoid throwing unhandled exceptions
-5. Grep for dangerouslySetInnerHTML usage
-6. Grep for eval() or Function() constructor usage
-7. Verify that timingSafeEqual is used for all hash/token comparisons in src/lib/pin-hash.ts
-8. Check that the session cookie sets httpOnly, secure, and sameSite flags
-9. Verify that error responses do not leak internal details (no raw error.message in JSON responses to clients)
-10. Run: npm audit
-11. Check that next.config.ts includes CSP, X-Frame-Options, X-Content-Type-Options, and Referrer-Policy headers
-12. Verify that RLS is enabled on all tables in supabase/schema.sql
-13. Check that join_queue() is SECURITY DEFINER and validates shop open status and queue cap
-14. Verify the cleanup cron endpoint checks CRON_SECRET
-
-Report any findings with file paths and line numbers.
-```
 
 ---
 
