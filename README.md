@@ -1,74 +1,120 @@
-# The Chop Shop — Walk-in Queue Manager
+# Chop Shop walk-in queue
 
-A real-time walk-in queue management system for The Chop Shop barbershop in Watsonville, CA. Customers can join the queue in-store via a kiosk or remotely from their phone, and barbers manage the queue from a staff dashboard.
+The walk-in line for The Chop Shop, a barbershop in Watsonville, CA. Customers join from a tablet in the shop or from their phone, barbers run the line from a staff dashboard, and a TV shows who's next and how long the wait is.
 
-**Live:** [thechopshopwatsonville.com](https://thechopshopwatsonville.com)
+**Live:** [queue.thechopshopwatsonville.com](https://queue.thechopshopwatsonville.com)
 
-## Features
+<img src="docs/images/join.png" width="340" alt="The screen for joining the queue: 0 of 8 spots taken, SMS verification required, and a box for the customer's first name.">
 
-- **Kiosk Mode** (`/kiosk`) — In-store iPad/tablet for walk-in customers to join the queue. Protected by a staff PIN.
-- **Remote Join** (`/join`) — Customers join the queue from their phone with SMS verification to prevent spam.
-- **Staff Dashboard** (`/staff`) — Barbers manage the queue: call next customer, skip, remove, and adjust active barber count.
-- **Public Display** (`/display`) — TV/monitor view showing the live queue with estimated wait times.
-- **Book Appointment** — Link to Booksy for customers who prefer to schedule ahead.
+<!--
+Better demo, when you have ten minutes:
+1. Start demo mode (see Setup). It uses made-up customers.
+2. Open /staff and /display side by side.
+3. Record about 15 seconds: call the next customer, watch the TV update, mark the cut done.
+4. Save it as docs/images/demo.gif and swap it in above.
+Don't record the live site. It shows real customers' names.
+-->
 
-## Tech Stack
+## What it does
 
-- **Framework:** Next.js 16 (App Router, TypeScript)
-- **Database & Realtime:** Supabase (PostgreSQL + Realtime subscriptions)
-- **Styling:** Tailwind CSS v4, shadcn/ui
-- **SMS Verification:** Twilio Verify API
-- **Hosting:** Vercel
-- **Domain:** Namecheap
+| Screen | Who uses it | What they do there |
+|---|---|---|
+| `/join` | Customers on their phone | Enter a name, verify by SMS, pick a service, then watch their place in line |
+| `/kiosk` | Walk-ins at the shop | Join on a shared tablet that staff unlock with a PIN |
+| `/staff` | Barbers | Call, finish, skip or remove customers, cap the line, open and close the shop, set who is taking walk-ins |
+| `/display` | The TV on the wall | See the live line with wait estimates |
 
-## Getting Started
+When a barber calls someone who joined by phone, that customer gets a text.
 
-### Prerequisites
+## How it's built
 
-- Node.js 20.9+
-- A Supabase project
-- A Twilio account (for SMS verification)
+```mermaid
+flowchart LR
+  phone["/join<br>customer's phone"] --> api
+  kiosk["/kiosk<br>shop tablet"] --> api
+  staff["/staff<br>barbers"] --> api
+  api["Next.js route handlers<br>validation, sessions,<br>rate limits"] --> db[("Postgres<br>on Supabase")]
+  api --> sms["Twilio<br>codes and texts"]
+  db -. live updates .-> screens["All four screens"]
+```
 
-### Installation
+Browsers can only read. Every write goes through a route handler that validates the input, checks who is asking, and then uses the server's database key. Joining, finishing a cut and moving someone back in line each run as a single Postgres function, so a failure halfway through can't leave the line in a bad state. Screens update through Supabase Realtime, with a 10-second poll as a backup. If the data is more than 25 seconds old, the TV says so.
+
+**The decision I'd explain first:** the "is there room?" check lives in the database, behind a Postgres advisory lock. If the app did that check, two people joining in the same second could both see one open spot and both get it. With the lock, joins happen one at a time, so nobody shares a position and the line can't go past its cap.
+
+### Security
+
+- Joining by phone takes a Cloudflare Turnstile check and a Twilio code. Each verified code works for one join.
+- PINs are hashed with scrypt. Sessions are signed, last 8 hours, and stop working when the PIN changes.
+- Attempts are counted in Postgres: 10 PIN tries per IP address, and 3 codes and 5 code checks per phone number, every 15 minutes.
+- The browser's database key can't read phone numbers or the PIN hash. Phone numbers are deleted when a visit ends.
+
+More detail in [SECURITY.md](SECURITY.md).
+
+## Tech stack
+
+| Part | What it uses |
+|---|---|
+| App | Next.js 16 (App Router), React 19, TypeScript |
+| Styling | Tailwind CSS 4, shadcn/ui |
+| Data | Supabase: PostgreSQL, Realtime, row-level security |
+| Text messages | Twilio Verify and Twilio Messaging |
+| Validation | Zod |
+| Hosting | Vercel, with a daily cleanup job |
+
+## Setup
+
+You need Node.js 20.9 or newer.
+
+### Demo mode, no accounts needed
 
 ```bash
 git clone https://github.com/geesanchez/chopshop-walkins.git
 cd chopshop-walkins
 npm install
+NEXT_PUBLIC_DEMO_MODE=true npm run dev
 ```
 
-### Environment Variables
+Open [localhost:3000](http://localhost:3000). Demo mode runs in memory with made-up customers, and only in development. The demo PIN and SMS code are in [`src/lib/demo-store.ts`](src/lib/demo-store.ts).
 
-Create a `.env.local` file in the root:
+### Full setup
 
-```env
-NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
-NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-STAFF_PIN=your_staff_pin
-SESSION_SECRET=your_random_session_secret
-CRON_SECRET=your_random_cron_secret
-NEXT_PUBLIC_TURNSTILE_SITE_KEY=your_turnstile_site_key
-TURNSTILE_SECRET_KEY=your_turnstile_secret_key
-TWILIO_ACCOUNT_SID=your_twilio_account_sid
-TWILIO_AUTH_TOKEN=your_twilio_auth_token
-TWILIO_VERIFY_SERVICE_SID=your_twilio_verify_service_sid
-TWILIO_PHONE_NUMBER=your_twilio_sender_number
-```
+1. Create a Supabase project, and a Twilio account with a Verify service.
+2. In the Supabase SQL editor, run these files in this order. Edit the barber names in `seed.sql` first.
 
-### Development
+   ```text
+   supabase/schema.sql
+   supabase/seed.sql
+   supabase/add-price.sql
+   supabase/update-prices-durations.sql
+   supabase/fix-anon-select-exposure.sql
+   supabase/01-pre-deploy-schema.sql
+   supabase/02-post-deploy-lockdown.sql
+   ```
 
-```bash
-npm run dev
-```
+3. Create `.env.local`:
 
-Open [http://localhost:3000](http://localhost:3000).
+   ```env
+   NEXT_PUBLIC_SUPABASE_URL=
+   NEXT_PUBLIC_SUPABASE_ANON_KEY=
+   SUPABASE_SERVICE_ROLE_KEY=
+   STAFF_PIN=
+   SESSION_SECRET=
+   CRON_SECRET=
+   NEXT_PUBLIC_TURNSTILE_SITE_KEY=
+   TURNSTILE_SECRET_KEY=
+   TWILIO_ACCOUNT_SID=
+   TWILIO_AUTH_TOKEN=
+   TWILIO_VERIFY_SERVICE_SID=
+   TWILIO_PHONE_NUMBER=
+   ```
 
-### Database Setup
+   `STAFF_PIN` is only used for the first login. After that the app stores a hash. Use long random strings for `SESSION_SECRET` and `CRON_SECRET`.
 
-For a fresh installation, apply `supabase/schema.sql` and your seed data, then apply `supabase/fix-anon-select-exposure.sql` and the two scripts below in order before launching the app.
+4. Run `npm run dev` and log in at `/staff`. The shop starts closed, so open it there before trying to join.
 
-### Upgrading an existing installation
+<details>
+<summary>Upgrading a shop that is already running</summary>
 
 1. Wait for the verified PR preview to build. Apply [01-pre-deploy-schema.sql](supabase/01-pre-deploy-schema.sql) in the production Supabase SQL Editor. Verify the added columns, nullable cut-history barber, and Realtime publication. The existing app still needs its original `join_queue` permission at this point.
 2. Deploy the server-verified join routes and confirm the production domains serve that deployment. Reload any kiosk or staff tabs opened before deployment so they load the current app. Staff and kiosk devices can sign back in with the same PIN.
@@ -76,24 +122,25 @@ For a fresh installation, apply `supabase/schema.sql` and your seed data, then a
 
 Both scripts can be rerun. The second script requires the new deployment to be live.
 
-## Routes
+</details>
 
-| Route | Description |
-|-------|-------------|
-| `/` | Home page with links to join queue or book appointment |
-| `/kiosk` | In-store kiosk (PIN protected) |
-| `/join` | Remote queue join (SMS verified) |
-| `/staff` | Staff dashboard (PIN protected) |
-| `/display` | Public queue display for TV/monitor |
+### Tests
 
-## Services & Pricing
+```bash
+npm test
+npm run lint
+```
 
-| Service | Price | Duration |
-|---------|-------|----------|
-| Haircut | $35 | 45 min |
-| Kids Cut | $35 | 45 min |
-| Haircut + Beard | $45 | 60 min |
+There are 13 tests. Most of them read the source and SQL and fail if a safeguard is removed, such as browser code calling the join function directly. Ticket lookup is tested by running it.
+
+## Roadmap
+
+Not built yet:
+
+- A CI test that fires many joins at once at a small cap and checks that no position repeats.
+- A browser test of the whole visit (join, call, done) in demo mode.
+- A page for the owner that charts `cut_history`, which is recorded today but not shown anywhere.
 
 ## License
 
-Private — All rights reserved.
+All rights reserved. The source is public to read and isn't licensed for reuse.
